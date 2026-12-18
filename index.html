@@ -331,6 +331,34 @@ html[data-theme="light"] .equation{background:rgba(0,0,0,0.05); color:#B5490A;}
 .summary-line{display:flex; justify-content:space-between; padding:7px 0; border-bottom:1px solid var(--card-border); font-size:13px;}
 .summary-line:last-child{border-bottom:none;}
 .summary-line b{font-family:var(--font-display);}
+
+/* ---------------- Chat Assistant ---------------- */
+.chat-fab{position:fixed; right:20px; bottom:20px; width:56px; height:56px; border-radius:50%; border:none; cursor:pointer; z-index:60; font-size:26px; line-height:1; color:#1b0f00; background:linear-gradient(135deg,var(--primary),var(--accent)); box-shadow:0 8px 24px rgba(255,107,0,0.45); transition:transform var(--transition);}
+.chat-fab:hover{transform:scale(1.08);}
+.chat-panel{display:none; position:fixed; right:20px; bottom:88px; width:380px; max-width:calc(100vw - 24px); height:min(600px, calc(100vh - 120px)); flex-direction:column; background:var(--panel); border:1px solid var(--card-border); border-radius:18px; box-shadow:var(--shadow-1); z-index:61; overflow:hidden;}
+.chat-panel.open{display:flex;}
+.chat-head{display:flex; align-items:center; justify-content:space-between; padding:12px 14px; background:linear-gradient(135deg,rgba(255,107,0,0.22),rgba(255,167,38,0.08)); border-bottom:1px solid var(--card-border);}
+.chat-title{font-family:var(--font-display); font-weight:800; font-size:14px;}
+.chat-sub{font-size:10.5px; color:var(--text-faint);}
+.chat-head-btns{display:flex; gap:6px;}
+.chat-head-btns button{background:var(--card); border:1px solid var(--card-border); color:var(--text); border-radius:8px; width:30px; height:30px; cursor:pointer; font-size:13px;}
+.chat-head-btns button:hover{border-color:var(--accent);}
+.chat-messages{flex:1; overflow-y:auto; padding:12px; display:flex; flex-direction:column;}
+.chat-msg{max-width:90%; padding:9px 12px; border-radius:14px; font-size:12.5px; line-height:1.55; margin-bottom:8px; word-wrap:break-word;}
+.chat-msg.user{align-self:flex-end; background:linear-gradient(135deg,var(--primary),var(--secondary)); color:#1b0f00; border-bottom-right-radius:4px;}
+.chat-msg.bot{align-self:flex-start; background:var(--card); border:1px solid var(--card-border); border-bottom-left-radius:4px;}
+.chat-msg code{display:block; font-family:var(--font-mono); font-size:11px; background:rgba(0,0,0,0.25); padding:6px 8px; border-radius:6px; margin:6px 0; white-space:pre-wrap;}
+.chat-confirm{display:flex; gap:8px; margin-top:8px;}
+.chat-faq-list{display:flex; flex-direction:column; gap:6px; margin-top:8px;}
+.chat-faq-btn{text-align:left; background:var(--card); border:1px solid var(--card-border); color:var(--text); border-radius:10px; padding:7px 10px; font-size:12px; cursor:pointer;}
+.chat-faq-btn:hover{border-color:var(--accent);}
+.chat-chips{display:flex; gap:6px; flex-wrap:wrap; padding:6px 12px 2px;}
+.chat-chip{background:var(--card); border:1px solid var(--card-border); color:var(--text-dim); border-radius:16px; padding:5px 10px; font-size:11px; cursor:pointer;}
+.chat-chip:hover{color:var(--accent); border-color:var(--accent);}
+.chat-input{display:flex; gap:8px; padding:10px 12px 12px; border-top:1px solid var(--card-border);}
+.chat-input .btn{padding:8px 12px;}
+@media(max-width:520px){ .chat-panel{right:8px; left:8px; width:auto; bottom:84px; height:min(560px, calc(100vh - 110px));} .chat-fab{right:14px; bottom:14px;} }
+@media print{ .chat-fab,.chat-panel{display:none !important;} }
 </style>
 </head>
 <body>
@@ -759,6 +787,23 @@ html[data-theme="light"] .equation{background:rgba(0,0,0,0.05); color:#B5490A;}
   </div>
 </div>
 
+<button id="chatFab" class="chat-fab" aria-label="Open the PressureDrop assistant" aria-expanded="false" title="Ask the PressureDrop Guide">💬</button>
+<section id="chatPanel" class="chat-panel" role="dialog" aria-label="PressureDrop assistant" aria-hidden="true">
+  <div class="chat-head">
+    <div><div class="chat-title">PressureDrop Guide</div><div class="chat-sub">Built-in assistant · works offline</div></div>
+    <div class="chat-head-btns">
+      <button id="chatFaqBtn" aria-label="Show frequently asked questions" title="FAQs">❓</button>
+      <button id="chatClearBtn" aria-label="Clear the conversation" title="Clear chat">🗑</button>
+      <button id="chatCloseBtn" aria-label="Close the assistant" title="Close">✕</button>
+    </div>
+  </div>
+  <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+  <div id="chatChips" class="chat-chips"></div>
+  <div class="chat-input">
+    <input id="chatInput" class="input" type="text" placeholder="Ask about pipes, pumps, results…" aria-label="Type your question" maxlength="300">
+    <button id="chatSendBtn" class="btn btn-primary" aria-label="Send">➤</button>
+  </div>
+</section>
 <div id="printArea"></div>
 
 <script>
@@ -3373,10 +3418,463 @@ class PressureDropApp{
 }
 
 /* ==========================================================================
+   CHAT ASSISTANT — rule-based, fully offline guide (no server, no API key).
+   ChatBrain = pure answer logic (testable without a DOM); ChatUI = floating widget.
+   ========================================================================== */
+const chatEsc=(s)=>String(s).replace(/[&<>"]/g,(c)=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const chatNorm=(t)=>String(t).toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+
+const CHAT_PAGES=[
+  {id:'dashboard', title:'Dashboard', names:['dashboard','home','overview page'], about:'live KPIs, design checks and the two overview charts'},
+  {id:'pipeline', title:'Pipeline Layout', names:['pipeline layout','pipeline','layout','pipe builder','builder'], about:'build segments, fittings and junctions, plus the sizing tool and the diagram'},
+  {id:'fluidEnergy', title:'Fluid & Energy', names:['fluid and energy','fluid energy','fluid','flow rate','pump and energy','energy'], about:'fluid properties, flow rate, pump efficiency and electricity cost'},
+  {id:'results', title:'Results', names:['results','result'], about:'full results, the calculation trace and recommendations'},
+  {id:'lossBreakdown', title:'Loss Breakdown', names:['loss breakdown','loss ranking','ranking'], about:'ranked pressure-loss contributors with percentages'},
+  {id:'pumpEng', title:'Pump Engineering', names:['pump engineering','pump curve','pump page','pump','vfd'], about:'pump curve entry, operating point, BEP and VFD analysis'},
+  {id:'charts', title:'Charts', names:['charts','chart','graphs','graph'], about:'pressure profile, Moody diagram, pump curve and more'},
+  {id:'reports', title:'Reports', names:['reports','report','exports','export page'], about:'the formal report with PDF, CSV, Excel and JSON export'},
+  {id:'library', title:'Engineering Library', names:['engineering library','library'], about:'equations, standards and data notes'},
+  {id:'settings', title:'Settings', names:['settings','setting','design criteria','velocity limits'], about:'theme, friction method and the project velocity standard'},
+  {id:'projects', title:'Projects', names:['projects','project','scenarios','scenario'], about:'saving and loading projects and comparing scenarios'}
+];
+
+const CHAT_FAQ=[
+  {id:'start', q:'How do I start a new calculation?'},
+  {id:'pressures', q:'What is friction pressure drop vs total required pressure?'},
+  {id:'gravity', q:'Why does it say Gravity Assisted Flow with 0 kW pump power?'},
+  {id:'segflow', q:'How do I set a different flow for each pipe?'},
+  {id:'velocity', q:'What do the velocity colours mean, and how do I change the limits?'},
+  {id:'standards', q:'Which pipe standards are included?'},
+  {id:'thickness', q:'How do I use a custom wall thickness?'},
+  {id:'csv', q:'What CSV format does the pump curve import need?'},
+  {id:'junctions', q:'How do merge and split junctions work?'},
+  {id:'opbep', q:'What are the operating point and BEP?'},
+  {id:'vfd', q:'How is the VFD energy saving calculated?'},
+  {id:'saveexport', q:'How do I save a project or export a report?'},
+  {id:'differ', q:'Why might my results differ from other software?'},
+  {id:'privacy', q:'Is my data stored anywhere?'},
+  {id:'drawing', q:'Can you read my P&ID or drawing?'}
+];
+
+const CHAT_KB=[
+  {id:'start', k:['start','get started','begin','new calculation','how to use','how do i use','first step','where do i begin','tutorial','walk me through','guide me'],
+   a:`<b>Starting a new calculation</b><br>1. <b>Fluid &amp; Energy</b> — pick the fluid (add a temperature for water), then set the flow rate, pump efficiency, operating hours and electricity cost.<br>2. <b>Pipeline Layout</b> — click <b>+ Pipe Segment</b>, choose the pipe standard, size and schedule, material, length and elevation change. Add <b>+ Fitting</b> or <b>+ Junction</b> between segments, in the order the liquid flows through them.<br>3. Check the <b>Dashboard</b>, <b>Results</b> and <b>Loss Breakdown</b> — everything updates live as you type.<br>4. Optional: <b>Pump Engineering</b> to compare a real pump curve, and <b>Reports</b> to export.`,
+   chips:['Take me to Pipeline Layout','How do I set a different flow for each pipe?']},
+  {id:'buildpipeline', k:['add segment','add pipe','add fitting','add junction','add valve','how to add','build pipeline','pipeline builder','reorder','move up','move down'],
+   a:`<b>Building the pipeline</b><br>On <b>Pipeline Layout</b> use <b>+ Pipe Segment</b>, <b>+ Fitting</b> and <b>+ Junction</b>. Items run in the order the liquid flows — use the ↑ ↓ arrows to reorder and ✕ to delete. A fitting uses the velocity of the pipe next to it, and a reducer or expander sits between the two pipe sizes it joins. I can add one for you if you ask.`,
+   chips:['Add a pipe segment for me','Add a fitting for me','Add a junction for me']},
+  {id:'pressures', k:['friction pressure drop','total required pressure','static elevation pressure','total system pressure','difference between friction','friction vs','pressure drop vs','elevation pressure','total dynamic head','tdh'],
+   a:`<b>Friction vs total required pressure</b><br>• <b>Friction pressure drop</b> = pressure lost to pipe friction plus fittings: ρ·g·(h<sub>f</sub> + h<sub>m</sub>). The velocity and kPa-per-100-m checks use this number.<br>• <b>Static elevation pressure</b> = ρ·g·Δz — a height requirement, not a loss.<br>• <b>Total system pressure</b> = friction + elevation.<br>• <b>Total required pressure</b> = system pressure + the discharge/static pressure you entered on Pipeline Layout.<br>• <b>Total dynamic head (TDH)</b> is the same requirement in metres of liquid; the pump is sized from it.`,
+   chips:['Explain my results']},
+  {id:'gravity', k:['gravity','gravity assisted','gravity flow','negative pump power','zero pump power','0 kw','net available pressure','no pump required','downhill'],
+   a:`<b>Gravity-assisted flow</b><br>If the pipeline drops in elevation and the pressure that drop supplies is larger than the friction loss plus your static requirement, the total required pressure would come out negative. Instead of showing negative numbers, PressureDrop reports <b>Gravity Assistance</b> and <b>Net Available Pressure</b> and sets pump power and annual energy cost to <b>0</b> — the liquid flows by gravity alone. Friction losses are still calculated normally.`,
+   chips:['Explain my results']},
+  {id:'segflow', k:['different flow','flow for each pipe','flow in each pipe','flow per segment','segment flow','manual flow','mass flow','volumetric flow','kg s','override flow','flow override','each pipe flow'],
+   a:`<b>Different flow in each pipe</b><br>Every pipe-segment card has a <b>Flow in this Pipe</b> selector: <i>Use Pipeline Flow</i> (default — the flow from Fluid &amp; Energy), <i>Volumetric (m³/h)</i> or <i>Mass (kg/s)</i>. Mass flow is converted with the fluid density (Q = ṁ/ρ), and velocity = Q ÷ flow area updates live in the card.<br>If the manual flows you enter add up to more than the main inlet flow, a red alert appears. To merge or split flows along the line, use <b>+ Junction</b> — the new flow carries on to every segment after it.`,
+   chips:['How do merge and split junctions work?']},
+  {id:'velocity', k:['velocity colour','velocity color','velocity limit','velocity range','velocity standard','design criteria','min velocity','max velocity','recommended velocity','velocity status','velocity warning','velocity too high','velocity high','high velocity','velocity too low','low velocity','excessive velocity'],
+   a:`<b>Velocity colours and limits</b><br>• <span style="color:var(--pass)">Green</span> — inside your design range. <span style="color:var(--warn)">Amber</span> — outside the range (too low or too high). <span style="color:var(--fail)">Red</span> — more than twice the maximum (excessive; erosion and water-hammer risk).<br>The range comes from <b>Settings → Project Design Criteria</b>: Water Distribution 0.9–3.0 m/s, Cooling Water 1.0–2.5, Fire Water 1.5–4.5, Food &amp; Beverage 0.6–1.5, or your own Custom min/max. That one setting drives every check and recommendation. If a segment is out of range, the <b>Automatic Pipe Size Recommendation</b> card on Pipeline Layout suggests sizes that fit.`,
+   chips:['Take me to Settings','Which size should I use?']},
+  {id:'standards', k:['pipe standard','asme','b36 10','b36 19','is 1239','is1239','ppr','hdpe','pvc','cpvc','nps','which standards','pipe database'],
+   a:`<b>Pipe standards included</b><br>• <b>ASME B36.10 / B36.19</b> — NPS 1/2″ to 64″, Schedules 5–160 and XXS. Wall thicknesses are exact tabulated values up to 12″; for 14″ and above they are a smooth engineering estimate, so confirm with ASME or the manufacturer for final design.<br>• <b>IS 1239 (Part 1):2004</b> — Light, Medium and Heavy classes from the standard's tables (nominal bore 6–150 mm; Light stops at 100 mm).<br>• <b>PPR</b> — PN10, PN16, PN20 and PN25 using the SDR relationship (wall = OD ÷ SDR, with SDR 17 / 11 / 7.4 / 6), sizes 20–160 mm.<br>HDPE, PVC and CPVC are available as materials (roughness values) but don't have their own dimension tables. Choose the standard in each segment card; OD, wall and ID appear straight away.`,
+   chips:['How do I use a custom wall thickness?']},
+  {id:'thickness', k:['custom thickness','wall thickness','thickness override','manual thickness','corroded','change thickness','override thickness'],
+   a:`<b>Custom wall thickness</b><br>In a segment card tick <b>Custom Thickness</b> (off by default) and type the wall thickness in mm. The internal diameter, flow area, velocity and pressure drop for that segment recalculate immediately, whatever pipe standard it uses — handy for corroded pipe or a manufacturer's certified thickness.`},
+  {id:'csv', k:['import csv','csv import','csv format','csv file','pump csv','upload csv','import pump','pump curve import','upload pump','import curve','pump data file','upload datasheet'],
+   a:`<b>Pump curve CSV format</b><br>Row 1 must be a header with these exact names (any capitalisation): <b>Flow, Head</b> (required) and <b>Efficiency, Power, NPSHr</b> (optional). Units: m³/h, m, %, kW, m.<code>Flow,Head,Efficiency,Power,NPSHr\n0,213,0,0,5\n200,206,45,23,6\n400,198,60,33,7</code>Rows are imported exactly in file order, and the Import Verification panel shows raw versus imported values side by side. If any row fails the check, analysis is blocked until it is fixed. PDF, XLSX and image datasheets can only be attached as a reference — type those points in by hand.`,
+   chips:['Take me to Pump Engineering','Pump curve looks wrong']},
+  {id:'junctions', k:['junction','merge junction','split junction','header junction','manifold','tee branch','branch flow','mass balance','mass balanced','branches','split flow','merge flow','combine flow'],
+   a:`<b>Merge and split junctions</b><br>Add one with <b>+ Junction</b> on Pipeline Layout and pick the type.<br>• <b>Merge / Header</b> — header flow = upstream flow (optional) + every branch you list; it carries on downstream. You can enter an expected header flow as a check.<br>• <b>Split / Tee / Manifold</b> — the incoming flow comes from upstream; list the outgoing branches (they must add up to it) and tick which one continues as the main line.<br>Each junction shows incoming, outgoing, difference, velocity and a live <b>PASS (mass balanced)</b> or <b>ERROR</b>. An ERROR means incoming ≠ outgoing — for example 15 in but 13 out — so adjust a branch flow. Branches that don't continue the main line are only used for the mass-balance check; their own pipework isn't modelled.`,
+   chips:['Take me to Pipeline Layout','Add a junction for me']},
+  {id:'opbep', k:['operating point','bep','best efficiency','distance from bep','duty point','pump curve intersection','where curves cross'],
+   a:`<b>Operating point and BEP</b><br>• <b>Operating point</b> — where your pump curve (a smooth spline through the points you entered) crosses the system curve (friction + fittings + elevation + static head). It gives the flow, head, efficiency, power and NPSHr the pump will really run at.<br>• <b>BEP</b> — the entered point with the highest efficiency. “Distance from BEP” shows how far the operating flow is from it; the validation warns if the required flow is more than 30% away from BEP, and fails if the pump can't deliver the required head.<br>Both are on the Pump Engineering page.`,
+   chips:['Take me to Pump Engineering','How is the VFD energy saving calculated?']},
+  {id:'vfd', k:['vfd','affinity','affinity law','frequency','hz','variable frequency','drive speed','energy saving','annual saving','optimum frequency','suggested frequency'],
+   a:`<b>VFD and energy saving</b><br>The affinity laws scale your pump curve to another frequency: Q ∝ N, H ∝ N², P ∝ N³ (efficiency kept at the matching point). PressureDrop finds the operating point at each frequency, plots the 30–60 Hz curves, and works out the saving as (power at 50 Hz − power at the current frequency) × operating hours × electricity cost. The suggested frequency is the lowest one between 30 and 60 Hz that still delivers at least 98% of the required flow.`,
+   chips:['Take me to Pump Engineering']},
+  {id:'saveexport', k:['save project','export','export to csv','download','print','pdf','csv export','excel export','json','report','load project','duplicate project','save my work','scenario'],
+   a:`<b>Save and export</b><br>• <b>Projects</b> page → <i>Save Current as Project</i> keeps the pipeline, fluid and flow inputs in this browser; you can load, rename, duplicate or delete them, and snapshot scenarios to compare.<br>• <b>Reports</b> page → Print / PDF, CSV, Excel and JSON export of the current design.`,
+   chips:['Take me to Reports','Take me to Projects']},
+  {id:'differ', k:['differ from','different from other software','compare with','other software','aft fathom','pipe flow expert','epanet','accuracy','accurate','match other','verify results','how accurate','trust','reliable','validated'],
+   a:`<b>Why results can differ from other software</b><br>Typical reasons: a different friction-factor method (switch Colebrook–White ↔ Swamee–Jain in Settings), pipe roughness or exact wall thickness, fitting K-values (editable per fitting), fluid property tables, or how reducers and expanders are treated — PressureDrop computes them from the real diameters with approximate coefficients, and adds no loss for the junction itself. Use it for design-stage estimates and verify critical designs against project standards and manufacturer data.`},
+  {id:'privacy', k:['data stored','privacy','my data','stored','server','upload to server','is it safe','offline','secure','where is my data','localstorage','local storage'],
+   a:`<b>Your data</b><br>Everything stays in your browser — saved projects use this browser's local storage and nothing you enter is sent to a server. Clearing site data (or <b>Settings → Clear</b>) removes it. Charts load the Chart.js library from the internet, so they need a connection; this assistant itself works offline.`},
+  {id:'drawing', k:['p id','pid','drawing','sketch','image recognition','read my drawing','detect pipes','scan drawing','photo of','recognise','recognize','ai detect'],
+   a:`<b>Drawings and P&amp;IDs</b><br>No — automatic reading of drawings, sketches or P&amp;IDs isn't built, because it needs real computer-vision AI that a standalone page can't provide honestly. You enter the layout in Pipeline Layout instead. For pump datasheets, a PNG/JPG can be attached as an on-screen reference while you type the curve points, or you can import a CSV.`},
+  {id:'darcy', k:['darcy','weisbach','head loss formula','major loss','pressure drop formula','how is pressure drop calculated','formula','equation','pressure drop'],
+   a:`<b>Darcy–Weisbach</b><br>Head loss in a straight pipe: h<sub>f</sub> = f·(L/D)·(V²/2g), and the pressure loss is ΔP = ρ·g·h<sub>f</sub>. It is applied to every segment using that segment's own diameter, flow and roughness; fittings add h<sub>m</sub> = K·V²/2g.`},
+  {id:'reynolds', k:['reynolds','laminar','turbulent','transitional','flow regime'],
+   a:`<b>Reynolds number</b><br>Re = ρ·V·D/μ. Below 2300 the flow is laminar (f = 64/Re), 2300–4000 is transitional (the friction factor is uncertain, so you get a warning), and above 4000 it is turbulent. It is shown live on each segment card.`},
+  {id:'friction', k:['friction factor','colebrook','swamee','moody','roughness','relative roughness'],
+   a:`<b>Friction factor and roughness</b><br>Laminar flow uses f = 64/Re. Turbulent flow uses Colebrook–White (solved iteratively) by default, or the explicit Swamee–Jain approximation — choose in Settings. Roughness ε comes from the pipe material (for example commercial steel 0.045 mm, PVC 0.0015 mm) and can be edited per segment.`},
+  {id:'kfactor', k:['k factor','k value','minor loss','fitting loss','loss coefficient','elbow','valve loss','globe valve','reducer','expander','contraction','expansion','custom k'],
+   a:`<b>Minor losses and K-factors</b><br>Each fitting loses h = K·V²/2g. The database has elbows, tees, wye, valves, check valves, entrance/exit, unions and strainers; you can type your own <b>K Override</b> or add a custom K-value component. Reducers, expanders and contractions are calculated from the actual diameters on either side.`},
+  {id:'npsh', k:['npsh','npshr','npsha','cavitation','vapor pressure','vapour pressure','suction'],
+   a:`<b>NPSH and cavitation</b><br>NPSH available = (atmospheric − vapour pressure)/ρg + the suction head margin you enter on Fluid &amp; Energy. Cavitation risk is flagged when it falls close to or below NPSH required. The dashboard check uses a rough estimate for NPSH required; for a real pump, put its NPSHr values in the Pump Engineering curve data.`},
+  {id:'schedule', k:['what is schedule','pipe schedule','sch 40','schedule 40','what is sch'],
+   a:`<b>Pipe schedule</b><br>The schedule number sets the wall thickness for a given pipe size: a higher schedule means a thicker wall and a smaller bore. Sch 40 is the common default. If a schedule isn't made in a given size, PressureDrop automatically uses the nearest available one.`},
+  {id:'systemcurve', k:['system curve','what is a system curve','proposed pump curve','proposed curve'],
+   a:`<b>System curve</b><br>The head the pipeline needs at each flow: friction + fitting losses + elevation + static pressure head. It rises with flow, and where it crosses the pump curve is the operating point. The Pump Engineering page also draws a proposed pump curve through your required duty point for comparison.`,
+   chips:['What are the operating point and BEP?']},
+  {id:'strainer', k:['strainer','y strainer','basket strainer','duplex','t strainer','in line strainer','clean dirty','clean and dirty','clogged'],
+   a:`<b>Strainers</b><br>Y-, Basket, Duplex, T- and In-Line strainers are in the fitting list, each with a Clean and a Dirty K-value (a dirty screen loses much more head as it loads up). These are typical values; use K Override for a manufacturer's figure. Their loss and share of the total appear in the fitting results and the Loss Breakdown.`},
+  {id:'sizing', k:['pipe size','which size','what size pipe','size recommendation','recommend pipe','pipe sizing','choose pipe size','right pipe size','diameter recommendation','oversized','undersized','which diameter'],
+   a:`<b>Choosing a pipe size</b><br>On <b>Pipeline Layout</b>, the <i>Automatic Pipe Size Recommendation</i> card sweeps standard sizes (Sch 40) for your flow, fluid and project velocity standard, and shows velocity, friction loss per 100 m and a relative cost rank for each. It recommends the size closest to the middle of your velocity range and lists alternatives. You can type a different flow to test.`,
+   chips:['Take me to Pipeline Layout']},
+  {id:'units', k:['units','metric','us customary','imperial','psi','gpm','convert units','unit system','feet','inches'],
+   a:`<b>Units</b><br>Use the <b>Metric / US Customary</b> toggle at the top to change how results are displayed (kPa ↔ psi, °C ↔ °F and so on). The pipe-segment fields themselves (length, elevation, flow in m³/h or kg/s, thickness in mm) are always entered in metric.`,
+   chips:['Switch to US units','Switch to metric']},
+  {id:'elevation', k:['elevation','static head','static pressure','discharge pressure','negative elevation'],
+   a:`<b>Elevation and static pressure</b><br>Each segment has an <b>Elevation Δ</b> (positive = the pipe rises, negative = it drops). Rises add ρ·g·Δz to the pressure the pump must supply; drops give gravity assistance. The <b>Discharge / Static Pressure</b> field on Pipeline Layout adds a required outlet pressure, for example a pressurised vessel.`},
+  {id:'t_chart', k:['chart empty','charts empty','chart not showing','charts not loading','blank chart','graph not showing','no chart','chart missing','charts not showing'],
+   a:`<b>Charts not showing?</b><br>• Charts load the Chart.js library from the internet — check your connection and reload.<br>• Add at least one pipe segment; an empty pipeline has nothing to plot.<br>• Pump Engineering charts need at least two pump curve points, and are blocked while a CSV import error is showing.<br>• Press <b>Calculate</b> or switch pages once to refresh.`},
+  {id:'t_pumpcurve', k:['pump curve wrong','pump curve flat','curve looks wrong','curve distorted','dashed','extrapolat','no operating point','operating point not','curves do not cross','curve not crossing'],
+   a:`<b>Pump curve looks wrong?</b><br>• Check units: flow in m³/h, head in m, efficiency in %, power in kW.<br>• Open the Raw vs Imported panel to confirm every row matches your CSV.<br>• The curve is a smooth spline through your points; the <b>dashed</b> part is extrapolated beyond your first or last point and trends toward zero head.<br>• “No operating point” means the pump curve never crosses the system curve in range — the pump may be too small or too large for the duty, or there are no points near the duty flow.`},
+  {id:'t_nan', k:['nan','infinity','not a number','wrong result','results look wrong','unrealistic','zero velocity','zero flow','no results','calculation error','blank results','results not showing'],
+   a:`<b>Results empty, zero or odd?</b><br>• Make sure the flow rate is above zero and every segment has a length and a valid size.<br>• A custom wall thickness near half the OD leaves a tiny bore — check the OD / Wall / ID readout.<br>• A steeply falling pipeline can legitimately give 0 kW pump power (gravity-assisted).<br>• A schedule that isn't made in a given size falls back to the nearest available one.`}
+];
+
+const CHAT_VELOCITY_NAMES=[
+  {name:'Water Distribution', words:['water distribution','distribution']},
+  {name:'Cooling Water', words:['cooling']},
+  {name:'Fire Water', words:['fire']},
+  {name:'Food & Beverage', words:['food','beverage']}
+];
+
+class ChatBrain{
+  constructor(app, hooks){
+    this.app=app; this.hooks=hooks||{}; this.pending=null;
+    CHAT_KB.forEach(e=>{ if(!e._k) e._k=e.k.map(chatNorm).filter(Boolean).map(s=>s.split(' ')); });
+    CHAT_PAGES.forEach(p=>{ if(!p._n) p._n=p.names.map(chatNorm).map(s=>s.split(' ')); });
+  }
+  static hasPhrase(tokens, phrase){
+    const n=phrase.length;
+    for(let i=0;i+n<=tokens.length;i++){
+      let ok=true;
+      for(let j=0;j<n;j++){
+        const t=tokens[i+j], p=phrase[j];
+        if(!(t===p || (p.length>=4 && t.startsWith(p)))){ ok=false; break; }
+      }
+      if(ok) return true;
+    }
+    return false;
+  }
+  say(html, chips, intent){ return {html, chips:chips||this.defaultChips(), confirm:false, intent:intent||''}; }
+  ask(html, run, intent){ this.pending={run}; return {html, chips:[], confirm:true, intent:intent||''}; }
+  defaultChips(){ return ['How do I start a new calculation?','Explain my results','Why is my pressure drop high?','What can you do?']; }
+
+  reply(raw){
+    const text=String(raw==null?'':raw).trim();
+    if(!text) return this.say('Type a question, or tap one of the suggestions below.');
+    const n=chatNorm(text), tokens=n.split(' ');
+    if(this.pending){
+      if(/^(yes|y|yeah|yep|ok|okay|sure|confirm|do it|go ahead|please do|haan|ha)$/.test(n)) return this.confirmYes();
+      if(/^(no|n|nope|cancel|stop|dont|don t|not now|nahi)$/.test(n)) return this.confirmNo();
+      this.pending=null;
+    }
+    const faq=CHAT_FAQ.find(f=>chatNorm(f.q)===n);
+    if(faq) return this.answerKB(faq.id);
+    if(tokens.length<=3 && /^(hi|hii|hello|hey|namaste|yo|good morning|good afternoon|good evening)\b/.test(n)) return this.greeting();
+    if(tokens.length<=6 && /\b(thanks|thank you|thx|thankyou)\b/.test(n)) return this.say("You're welcome! Ask me anything else about your design.", null, 'thanks');
+    if(/(what can you do|what do you do|how can you help|how do you help|your features|capabilities|who are you|what are you)/.test(n) || /^help( me)?$/.test(n)) return this.capabilities();
+    const act=this.tryAction(text,n); if(act) return act;
+    const nav=this.tryNavigation(n,tokens); if(nav) return nav;
+    const dyn=this.tryDynamic(n); if(dyn) return dyn;
+    const kb=this.matchKB(tokens); if(kb) return this.answerKB(kb.id);
+    return this.fallback();
+  }
+
+  confirmYes(){ const p=this.pending; this.pending=null; return p? p.run() : this.say('Nothing is waiting for confirmation.'); }
+  confirmNo(){ this.pending=null; return this.say("Okay — I won't change anything."); }
+
+  greeting(){
+    return this.say(`Hi! I'm the <b>PressureDrop Guide</b>, a built-in assistant that works offline. I can:<br>• walk you through a calculation step by step<br>• open any page for you<br>• explain <i>your</i> live results and warnings<br>• add segments, fittings or junctions, switch units and set the velocity standard (I always ask first)<br>• answer questions about formulas, standards, pumps, VFDs and errors<br>Tap a suggestion, or the ❓ button for FAQs.`, null, 'greeting');
+  }
+  capabilities(){
+    return this.say(`<b>What I can do</b><br>• <b>Guide you</b> — “How do I start?”<br>• <b>Open pages</b> — “Take me to Pump Engineering”<br>• <b>Explain your results</b> — “Explain my results”, “Why is my pressure drop high?”, “What pump do I need?”, “Any errors in my design?”<br>• <b>Do simple actions</b> after you confirm — add a pipe segment, fitting or junction, switch Metric/US, set the velocity standard<br>• <b>Explain terms</b> — Reynolds number, K-factor, NPSH, BEP, affinity laws, junctions<br>• <b>Troubleshoot</b> — CSV import, mass-balance errors, empty charts, odd pump curves<br>I'm a rule-based guide for this tool, not a general AI, so I stick to PressureDrop and basic hydraulics.`, ['FAQs','Explain my results','How do I start a new calculation?'], 'capabilities');
+  }
+  faqPanel(){
+    const items=CHAT_FAQ.map(f=>`<button class="chat-faq-btn" data-q="${chatEsc(f.q)}">${chatEsc(f.q)}</button>`).join('');
+    return this.say(`<b>Frequently asked questions</b><br>Tap one to see the answer:<div class="chat-faq-list">${items}</div>`, ['Explain my results','What can you do?'], 'faq');
+  }
+  fallback(){
+    return this.say("I'm not sure I understood that. I'm a built-in guide, so I can only help with PressureDrop and basic hydraulics. Try one of these, or tap ❓ for the FAQs:", ['How do I start a new calculation?','Explain my results','Which pipe standards are included?','What can you do?'], 'fallback');
+  }
+  answerKB(id){
+    const e=CHAT_KB.find(x=>x.id===id);
+    return e? this.say(e.a, e.chips, 'kb:'+id) : this.fallback();
+  }
+  matchKB(rawTokens){
+    const tokens=rawTokens.filter(t=>t!=='a' && t!=='an' && t!=='the'); // articles never carry meaning for keyword matching
+    let best=null, bestScore=0;
+    for(const e of CHAT_KB){
+      let s=0;
+      for(const kw of e._k){ if(ChatBrain.hasPhrase(tokens,kw)) s += kw.length===1 ? 3 : 4*kw.length; }
+      if(s>bestScore){ bestScore=s; best=e; }
+    }
+    return bestScore>=3 ? best : null;
+  }
+
+  tryAction(text,n){
+    const app=this.app, h=this.hooks;
+    if(/^(please )?(recalculate|re calculate|calculate|run( the)? calculation|refresh( results)?)( now)?$/.test(n)){
+      if(h.click) h.click('calcBtn');
+      return this.say('Recalculating now — every page updates automatically whenever you change an input, so this is just a manual refresh.', null, 'action:calc');
+    }
+    const howTo=/^(how|where|what|why|which|when)\b/.test(n) || /\bhow (do|can|to|should|would)\b/.test(n);
+    if(howTo) return null;
+
+    const wantsMetric=/\b(metric|si)\b/.test(n), wantsUS=/\b(to us|us customary|us units?|imperial|fps|psi|gpm)\b/.test(n);
+    if(/\b(switch|change|set|use|convert|go|show|display)\b/.test(n) && wantsMetric!==wantsUS){
+      const target=wantsMetric?'metric':'us';
+      if(app.units && app.units.system===target) return this.say(`You're already using ${target==='metric'?'Metric':'US Customary'} units.`, null, 'action:units');
+      return this.ask(`Switch the display units to <b>${target==='metric'?'Metric':'US Customary'}</b>?`, ()=>{
+        if(h.click) h.click(target==='metric'?'unitMetric':'unitUS');
+        return this.say(`Done — results are now shown in ${target==='metric'?'Metric':'US Customary'} units. (Pipe-segment inputs stay metric.)`, null, 'done:units');
+      }, 'action:units');
+    }
+
+    if(/\b(set|use|change|switch|apply|select|choose|make)\b/.test(n) && /\b(velocity|velocities|standard|criteria)\b/.test(n)){
+      const nums=(text.match(/\d+(?:\.\d+)?/g)||[]).map(Number);
+      if(nums.length>=2 && nums[0]>=0 && nums[0]<nums[1] && nums[1]<=30){
+        const a=nums[0], b=nums[1];
+        return this.ask(`Set a <b>Custom</b> project velocity range of <b>${a} – ${b} m/s</b>? Every velocity check and recommendation will use it.`, ()=>{
+          if(h.setVelocityRange) h.setVelocityRange(a,b);
+          return this.say(`Done — the project velocity range is now ${a}–${b} m/s (Custom).`, null, 'done:velocity');
+        }, 'action:velocity');
+      }
+      const tokens=n.split(' ');
+      const tpl=CHAT_VELOCITY_NAMES.find(t=>t.words.some(w=>ChatBrain.hasPhrase(tokens, chatNorm(w).split(' '))));
+      if(tpl){
+        const r=app.velocityTemplates && app.velocityTemplates[tpl.name];
+        const rng=r?` (${r.vMin}–${r.vMax} m/s)`:'';
+        return this.ask(`Switch the project velocity standard to <b>${chatEsc(tpl.name)}</b>${rng}? Every velocity check and recommendation will use it.`, ()=>{
+          if(h.setVelocityTemplate) h.setVelocityTemplate(tpl.name);
+          return this.say(`Done — the velocity standard is now <b>${chatEsc(tpl.name)}</b>${rng}.`, ['Explain my results'], 'done:velocity');
+        }, 'action:velocity');
+      }
+    }
+
+    if(/\b(add|insert|create|put|append)\b/.test(n)){
+      if(/\b(junction|merge|split|manifold|branch)\b/.test(n)){
+        return this.ask(`I'll add a <b>junction</b> (a Merge Junction by default) at the end of your pipeline and open <b>Pipeline Layout</b>. You can change its type and branch flows in its card. Go ahead?`, ()=>{
+          if(h.click) h.click('addJunctionBtn'); if(h.navigate) h.navigate('pipeline');
+          return this.say('Done — a junction card was added. Set its type, the branch names and flows, and watch the mass-balance check update.', ['How do merge and split junctions work?'], 'done:addJunction');
+        }, 'action:addJunction');
+      }
+      if(/\b(fitting|valve|elbow|tee|strainer|reducer|expander|bend)\b/.test(n)){
+        return this.ask(`I'll add a <b>fitting</b> (a 90° standard elbow by default) at the end of your pipeline and open <b>Pipeline Layout</b>. Pick the real type — valve, strainer, reducer and so on — from its Type dropdown. Go ahead?`, ()=>{
+          if(h.click) h.click('addFittingBtn'); if(h.navigate) h.navigate('pipeline');
+          return this.say('Done — a fitting card was added. Choose its type and quantity, or type a K override.', ['Which strainer types are available?'], 'done:addFitting');
+        }, 'action:addFitting');
+      }
+      if(/\b(pipe|segment|line|section)\b/.test(n)){
+        return this.ask(`I'll add a new <b>pipe segment</b> at the end of your pipeline and open <b>Pipeline Layout</b>. Go ahead?`, ()=>{
+          if(h.click) h.click('addSegmentBtn'); if(h.navigate) h.navigate('pipeline');
+          return this.say('Done — a new segment (4″ Sch 40, commercial steel, 50 m) was added. Rename it and set its standard, size, length, elevation and flow in its card.', ['Which size should I use?'], 'done:addSegment');
+        }, 'action:addSegment');
+      }
+    }
+    return null;
+  }
+
+  tryNavigation(n,tokens){
+    const navVerb=/\b(go to|goto|open|take me to|take me|navigate to|navigate|switch to|jump to|show me the|bring me to|visit)\b/.test(n) || /^where (is|are|can i find|do i find)\b/.test(n);
+    if(!navVerb) return null;
+    let best=null, bestLen=0;
+    CHAT_PAGES.forEach(p=>p._n.forEach(ph=>{
+      const len=ph.join(' ').length;
+      if(len>bestLen && ChatBrain.hasPhrase(tokens,ph)){ best=p; bestLen=len; }
+    }));
+    if(!best) return null;
+    if(this.hooks.navigate) this.hooks.navigate(best.id);
+    return this.say(`Opening <b>${chatEsc(best.title)}</b> — ${best.about}.`, null, 'nav:'+best.id);
+  }
+
+  tryDynamic(n){
+    if((/\b(pressure|head)\b.*\b(drop|loss)/.test(n) && /\b(high|large|big|huge|too|excessive|reduce|lower|cut|decrease|minimi[sz]e)\b/.test(n))
+       || /\b(biggest|largest|main|major) (loss|source)/.test(n) || /^where (is|are) (the )?(loss|losses)/.test(n)) return this.whyPressureHigh();
+    if(/\b(my|each|every|all|segment)\b.*\b(velocity|velocities)\b/.test(n) && !/(colour|color|limit|standard|range|criteria|change|set)/.test(n)) return this.velocitySummary();
+    if((/\b(what|which)\b.*\bpump\b.*\b(need|size|require|select|choose)/.test(n)) || (/\b(my|required|current)\b.*\b(duty|motor size|pump size|pump power|brake power)\b/.test(n))) return this.dutyPoint();
+    if(/\b(any|check|find|show|list)\b.*\b(error|warning|problem|issue|fail|mistake)\w*/.test(n) || /\bcheck my (design|pipeline|calculation|system)\b/.test(n) || /\bis (my|the) (design|pipeline) (ok|okay|fine|good|safe|correct)\b/.test(n) || /\bvalidate my\b/.test(n)) return this.checkDesign();
+    if((/\b(explain|summari[sz]e|summary|overview|interpret|analy[sz]e|review)\b/.test(n) && /\b(result|design|calculation|pipeline|system|output|numbers?)\w*/.test(n))
+       || /^(summary|my results|results summary|give me a summary|how is my design|how am i doing)$/.test(n)
+       || /\bwhat (is|are|s) my\b.*\b(pressure|power|cost|flow|head|loss)/.test(n)) return this.explainResults();
+    return null;
+  }
+
+  snap(){
+    const app=this.app, res=app.lastResult, ctx=app.lastCtx;
+    if(!res || !ctx || !res.segResults || res.segResults.length===0) return null;
+    return {res, ctx};
+  }
+  noData(){
+    return this.say('Your pipeline is empty, so there is nothing to analyse yet. Add at least one pipe segment on <b>Pipeline Layout</b>, then ask me again.', ['Add a pipe segment for me','How do I start a new calculation?'], 'dyn:nodata');
+  }
+
+  explainResults(){
+    const s=this.snap(); if(!s) return this.noData();
+    const {res, ctx}=s, app=this.app, u=app.units.labels();
+    const press=(v)=>app.units.paToDisplay(v).toFixed(2)+' '+u.press;
+    const L=[];
+    L.push(`• <b>Pipeline:</b> ${res.segResults.length} segment(s), ${app.units.mToDisplay(res.cumLengthM).toFixed(1)} ${u.len}, ${chatEsc(ctx.fluidName)} at ${app.units.m3hFromM3s(res.Q_m3s).toFixed(1)} m³/h`);
+    const dp100=(res.frictionPressureDropPa/1000)/(Math.max(res.cumLengthM,0.01)/100);
+    L.push(`• <b>Friction pressure drop:</b> ${press(res.frictionPressureDropPa)} (${dp100.toFixed(2)} kPa per 100 m)`);
+    const bd=app.buildLossBreakdown(res);
+    if(bd.length) L.push(`• <b>Largest loss:</b> ${chatEsc(bd[0].name)} — ${bd[0].pct.toFixed(1)}% of the friction loss`);
+    const {vMin,vMax}=app.designCriteria, vs=res.segResults.map(x=>x.V);
+    const out=res.segResults.filter(x=>x.V>vMax||x.V<vMin);
+    L.push(`• <b>Velocity:</b> ${Math.min(...vs).toFixed(2)}–${Math.max(...vs).toFixed(2)} m/s against your ${chatEsc(app.designCriteria.template)} standard (${vMin}–${vMax} m/s)`+(out.length?` — outside the range: ${out.map(x=>chatEsc(x.name)).join(', ')}`:' — all within range'));
+    if(res.isGravityAssisted) L.push(`• <b>Gravity-assisted flow:</b> gravity supplies ${press(res.gravityAssistancePa)}; net available ${press(res.netAvailablePressurePa)}; pump power and energy cost are 0.`);
+    else L.push(`• <b>Total required pressure:</b> ${press(res.totalRequiredPressurePa)} · head ${res.totalDynamicHeadMDisplay.toFixed(1)} m · brake power ${(res.brakePowerW/1000).toFixed(2)} kW · energy cost ${res.annualCost.toFixed(0)} ${u.cost.split('/')[0]} per year`);
+    const jr=res.junctionResults||[];
+    if(jr.length){ const bad=jr.filter(j=>j.massBalance.status==='ERROR'); L.push(`• <b>Junctions:</b> ${bad.length? bad.length+' of '+jr.length+' have a mass-balance ERROR' : 'all '+jr.length+' mass-balanced'}`); }
+    const checks=app.buildValidation(res);
+    L.push(`• <b>Design checks:</b> ${checks.filter(c=>c.status==='FAIL').length} fail, ${checks.filter(c=>c.status==='WARNING').length} warning`);
+    return this.say(`<b>Your design at a glance</b><br>${L.join('<br>')}`, ['Why is my pressure drop high?','Any errors in my design?','What pump do I need?'], 'dyn:explain');
+  }
+
+  whyPressureHigh(){
+    const s=this.snap(); if(!s) return this.noData();
+    const {res}=s, app=this.app, u=app.units.labels();
+    const press=(v)=>app.units.paToDisplay(v).toFixed(2)+' '+u.press;
+    const dp100=(res.frictionPressureDropPa/1000)/(Math.max(res.cumLengthM,0.01)/100);
+    const lvl=dp100>50?'<b>excessive</b> (over 50 kPa per 100 m)':dp100>20?'<b>high</b> (over 20 kPa per 100 m)':'within the usual limit of 20 kPa per 100 m';
+    const L=[`Your friction pressure drop is ${press(res.frictionPressureDropPa)} — ${dp100.toFixed(2)} kPa per 100 m, which is ${lvl}.`];
+    const top=app.buildLossBreakdown(res).slice(0,3);
+    if(top.length) L.push('<b>Biggest contributors:</b><br>'+top.map((b,i)=>`${i+1}. ${chatEsc(b.name)} — ${press(b.pa)} (${b.pct.toFixed(1)}%)`).join('<br>'));
+    const {vMax}=app.designCriteria, fast=res.segResults.filter(x=>x.V>vMax);
+    if(fast.length) L.push(`<b>Fast pipes:</b> ${fast.map(x=>`${chatEsc(x.name)} (${x.V.toFixed(2)} m/s)`).join(', ')} exceed your ${vMax} m/s limit — friction loss rises roughly with the square of velocity.`);
+    if(res.elevationPressurePa>0) L.push(`Note: the pipeline also rises, which adds ${press(res.elevationPressurePa)} of <i>static</i> pressure to the pump duty — that is height, not friction.`);
+    if(res.staticPressurePa>0) L.push(`Your outlet/static pressure requirement adds ${press(res.staticPressurePa)}.`);
+    const recs=RecommendationEngine.generate(app.buildRecCtx(res)).slice(0,3).map(r=>chatEsc(r.replace(/<[^>]+>/g,'')));
+    if(recs.length) L.push('<b>Suggestions:</b><br>'+recs.map(r=>'• '+r).join('<br>'));
+    return this.say(L.join('<br><br>'), ['Take me to Loss Breakdown','Which size should I use?'], 'dyn:whyHigh');
+  }
+
+  velocitySummary(){
+    const s=this.snap(); if(!s) return this.noData();
+    const {res}=s, {vMin,vMax,template}=this.app.designCriteria;
+    const rows=res.segResults.map(x=>{
+      const st=ValidationEngine.velocityCheck(x.name,x.V,vMin,vMax).status;
+      return `${st==='PASS'?'🟢':st==='WARNING'?'🟠':'🔴'} ${chatEsc(x.name)} (${chatEsc(x.sizeLabel)}): <b>${x.V.toFixed(2)} m/s</b>`;
+    });
+    return this.say(`<b>Velocity by segment</b> — ${chatEsc(template)} standard (${vMin}–${vMax} m/s)<br>${rows.join('<br>')}`, ['Which size should I use?','What do the velocity colours mean, and how do I change the limits?'], 'dyn:velocity');
+  }
+
+  dutyPoint(){
+    const s=this.snap(); if(!s) return this.noData();
+    const {res, ctx}=s, app=this.app, Q=app.units.m3hFromM3s(res.Q_m3s);
+    if(res.isGravityAssisted) return this.say(`<b>Required pump duty</b><br>At ${Q.toFixed(1)} m³/h gravity supplies more pressure than the pipeline needs, so <b>no pump is required</b> (0 kW).`, ['Why does it say Gravity Assisted Flow with 0 kW pump power?'], 'dyn:duty');
+    const brake=res.brakePowerW/1000, sizes=PressureDropApp.STANDARD_MOTOR_SIZES_KW;
+    const motor=sizes.find(m=>m>=brake*1.15) || sizes[sizes.length-1];
+    return this.say(`<b>Required pump duty</b><br>• Flow: <b>${Q.toFixed(1)} m³/h</b><br>• Head (TDH): <b>${res.totalDynamicHeadMDisplay.toFixed(1)} m</b><br>• Hydraulic power ${(res.hydPowerW/1000).toFixed(2)} kW · brake power <b>${brake.toFixed(2)} kW</b> at ${ctx.pumpEff}% efficiency<br>• Suggested motor: <b>${motor} kW</b> (15% margin, next standard size)`, ['Take me to Pump Engineering'], 'dyn:duty');
+  }
+
+  checkDesign(){
+    const s=this.snap(); if(!s) return this.noData();
+    const checks=this.app.buildValidation(s.res);
+    const fails=checks.filter(c=>c.status==='FAIL'), warns=checks.filter(c=>c.status==='WARNING');
+    const list=(arr)=>arr.slice(0,6).map(c=>'• '+chatEsc(c.msg)).join('<br>')+(arr.length>6?`<br>…and ${arr.length-6} more`:'');
+    if(!fails.length && !warns.length) return this.say(`✅ <b>No failures or warnings.</b> All ${checks.length} design checks passed or are informational.`, ['Explain my results'], 'dyn:check');
+    let html='';
+    if(fails.length) html+=`🔴 <b>${fails.length} failure(s)</b><br>${list(fails)}`;
+    if(warns.length) html+=`${html?'<br><br>':''}🟠 <b>${warns.length} warning(s)</b><br>${list(warns)}`;
+    return this.say(html, ['Why is my pressure drop high?','Explain my results'], 'dyn:check');
+  }
+}
+
+class ChatUI{
+  constructor(app){
+    this.app=app;
+    this.brain=new ChatBrain(app,{
+      navigate:(id)=>app.setView(id),
+      click:(id)=>{ const el=document.getElementById(id); if(el) el.click(); },
+      setVelocityTemplate:(name)=>{ const sel=document.getElementById('velocityTemplate'); if(sel){ sel.value=name; sel.dispatchEvent(new Event('change')); } },
+      setVelocityRange:(a,b)=>{ const mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(mn&&mx){ mn.value=a; mn.dispatchEvent(new Event('input')); mx.value=b; mx.dispatchEvent(new Event('input')); } }
+    });
+    this.fab=document.getElementById('chatFab'); this.panel=document.getElementById('chatPanel');
+    this.msgs=document.getElementById('chatMessages'); this.chips=document.getElementById('chatChips'); this.input=document.getElementById('chatInput');
+    this.key='pd_chat_v1';
+    this.history=this.load();
+    this.bind();
+    if(this.history.length) this.history.forEach(m=>this.render(m.role,m.html)); else this.showBot(this.brain.greeting());
+    this.renderChips(this.brain.defaultChips());
+  }
+  load(){
+    try{
+      const raw=sessionStorage.getItem(this.key); const arr=raw?JSON.parse(raw):[];
+      return Array.isArray(arr)? arr.filter(m=>m && (m.role==='user'||m.role==='bot') && typeof m.html==='string').slice(-60) : [];
+    }catch(e){ return []; }
+  }
+  save(){ try{ sessionStorage.setItem(this.key, JSON.stringify(this.history.slice(-60))); }catch(e){} }
+  bind(){
+    this.fab.addEventListener('click',()=>this.toggle());
+    document.getElementById('chatCloseBtn').addEventListener('click',()=>this.toggle(false));
+    document.getElementById('chatFaqBtn').addEventListener('click',()=>this.showBot(this.brain.faqPanel()));
+    document.getElementById('chatClearBtn').addEventListener('click',()=>{
+      this.history=[]; this.save(); this.msgs.innerHTML=''; this.brain.pending=null;
+      this.showBot(this.brain.greeting()); this.renderChips(this.brain.defaultChips());
+    });
+    document.getElementById('chatSendBtn').addEventListener('click',()=>this.send());
+    this.input.addEventListener('keydown',(e)=>{ if(e.key==='Enter'){ e.preventDefault(); this.send(); } });
+    document.addEventListener('keydown',(e)=>{ if(e.key==='Escape' && this.panel.classList.contains('open')) this.toggle(false); });
+    this.msgs.addEventListener('click',(e)=>{ const b=e.target.closest('[data-q]'); if(b) this.submit(b.dataset.q); });
+  }
+  toggle(open){
+    const want = open===undefined ? !this.panel.classList.contains('open') : open;
+    this.panel.classList.toggle('open', want);
+    this.panel.setAttribute('aria-hidden', want?'false':'true');
+    this.fab.setAttribute('aria-expanded', want?'true':'false');
+    if(want) setTimeout(()=>this.input.focus(),50);
+  }
+  render(role, html){
+    const div=document.createElement('div');
+    div.className='chat-msg '+role; div.innerHTML=html;
+    this.msgs.appendChild(div); this.msgs.scrollTop=this.msgs.scrollHeight;
+    return div;
+  }
+  showBot(out){
+    const el=this.render('bot', out.html);
+    if(out.confirm){
+      const box=document.createElement('div'); box.className='chat-confirm';
+      const yes=document.createElement('button'); yes.className='btn btn-primary btn-sm'; yes.textContent='Yes, do it';
+      const no=document.createElement('button'); no.className='btn btn-sm'; no.textContent='No';
+      const done=()=>{ yes.disabled=true; no.disabled=true; };
+      yes.addEventListener('click',()=>{ done(); this.showBot(this.brain.confirmYes()); });
+      no.addEventListener('click',()=>{ done(); this.showBot(this.brain.confirmNo()); });
+      box.appendChild(yes); box.appendChild(no); el.appendChild(box);
+    } else {
+      this.history.push({role:'bot', html:out.html}); this.save();
+    }
+    this.renderChips(out.chips && out.chips.length? out.chips : (out.confirm? [] : this.brain.defaultChips()));
+    this.msgs.scrollTop=this.msgs.scrollHeight;
+  }
+  renderChips(list){
+    this.chips.innerHTML='';
+    (list||[]).slice(0,5).forEach(label=>{
+      const b=document.createElement('button'); b.className='chat-chip'; b.textContent=label;
+      b.addEventListener('click',()=>{ if(label==='FAQs'){ this.showBot(this.brain.faqPanel()); } else this.submit(label); });
+      this.chips.appendChild(b);
+    });
+  }
+  send(){ const t=this.input.value; this.input.value=''; this.submit(t); }
+  submit(text){
+    const t=String(text||'').trim(); if(!t) return;
+    const html=chatEsc(t);
+    this.render('user', html); this.history.push({role:'user', html}); this.save();
+    let out;
+    try{ out=this.brain.reply(t); }catch(err){ console.error('PressureDrop chat error', err); out=this.brain.say('Sorry — something went wrong while answering that. Please try rephrasing.'); }
+    this.showBot(out);
+  }
+}
+
+/* ==========================================================================
    BOOTSTRAP
    ========================================================================== */
 window.addEventListener('DOMContentLoaded',()=>{
   window.pdApp = new PressureDropApp();
+  try{ window.pdChat = new ChatUI(window.pdApp); }catch(err){ console.error('PressureDrop: chat assistant failed to start', err); }
 });
 
 })();
