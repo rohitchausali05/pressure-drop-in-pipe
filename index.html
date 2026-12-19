@@ -546,7 +546,7 @@ html[data-theme="light"] .equation{background:rgba(0,0,0,0.05); color:#B5490A;}
                 <option value="mass">Mass Flow</option>
               </select>
             </div>
-            <div class="field"><label id="flowInputLabel">Volumetric Flow <span id="flowUnit">(m³/h)</span></label>
+            <div class="field"><label><span id="flowInputLabel">Volumetric Flow</span> <span id="flowUnit">(m³/h)</span></label>
               <input class="input" id="flowValue" type="number" value="200" step="any">
             </div>
             <div class="field"><label>Derived Values</label>
@@ -792,6 +792,7 @@ html[data-theme="light"] .equation{background:rgba(0,0,0,0.05); color:#B5490A;}
   <div class="chat-head">
     <div><div class="chat-title">PressureDrop Guide</div><div class="chat-sub">Built-in assistant · works offline</div></div>
     <div class="chat-head-btns">
+      <button id="chatUndoBtn" aria-label="Undo the assistant's last change" title="Undo last assistant change">↩</button>
       <button id="chatFaqBtn" aria-label="Show frequently asked questions" title="FAQs">❓</button>
       <button id="chatClearBtn" aria-label="Clear the conversation" title="Clear chat">🗑</button>
       <button id="chatCloseBtn" aria-label="Close the assistant" title="Close">✕</button>
@@ -3541,9 +3542,246 @@ const CHAT_VELOCITY_NAMES=[
   {name:'Food & Beverage', words:['food','beverage']}
 ];
 
+/* ==========================================================================
+   AGENT TOOLS — every action the assistant can take is a named tool with a risk
+   level: read (free), change (snapshots the design first so it can be undone),
+   meta (undo/redo). A future LLM agent will call exactly these tools — it never
+   does the maths itself; the calculation engine does.
+   ========================================================================== */
+const CHAT_FITTING_WORDS=[
+  ['gate valve','Gate Valve (Open)'],['globe valve','Globe Valve (Open)'],['ball valve','Ball Valve (Open)'],['butterfly valve','Butterfly Valve (Open)'],
+  ['angle valve','Angle Valve (Open)'],['swing check','Check Valve – Swing'],['lift check','Check Valve – Lift'],['check valve','Check Valve – Swing'],
+  ['long radius','90° Elbow – Long Radius'],['45 elbow','45° Elbow'],['45 degree','45° Elbow'],['return bend','180° Return Bend'],['mitered','90° Mitered Bend'],['elbow','90° Elbow – Standard'],
+  ['tee branch','Tee – Branch Flow'],['wye','Wye – 45° Branch'],['tee','Tee – Through Run'],['union','Union / Coupling'],
+  ['y strainer','Y-Strainer (Clean)'],['basket strainer','Basket Strainer (Clean)'],['duplex','Duplex Strainer (Clean)'],['t strainer','T-Strainer (Clean)'],
+  ['in line strainer','In-Line Strainer (Clean)'],['strainer','Y-Strainer (Clean)'],['entrance','Entrance – Sharp'],['exit','Exit']
+];
+
+class AgentTools{
+  constructor(app, env){
+    this.app=app; this.env=env||{}; this.undoStack=[]; this.redoStack=[]; this.log=[];
+    this.registry=this.buildRegistry();
+  }
+  list(){ return Object.values(this.registry).map(t=>({name:t.name, risk:t.risk, description:t.description, params:t.params||{}})); }
+  snapshot(){
+    const app=this.app;
+    return JSON.parse(JSON.stringify({pipeline:app.pipeline, designCriteria:app.designCriteria, units:app.units.system}));
+  }
+  restore(st){
+    const app=this.app, env=this.env;
+    app.pipeline=JSON.parse(JSON.stringify(st.pipeline));
+    Object.assign(app.designCriteria, st.designCriteria);
+    if(env.syncVelocityInputs) env.syncVelocityInputs(app.designCriteria);
+    if(app.units.system!==st.units && env.click) env.click(st.units==='metric'?'unitMetric':'unitUS');
+    app.renderPipelineList(); app.recalculate();
+  }
+  call(name, args){
+    const tool=this.registry[name], a=args||{};
+    if(!tool){
+      const r={ok:false, message:`Unknown tool "${name}".`};
+      this.log.push({t:Date.now(), tool:name, args:a, ok:false, message:r.message});
+      return r;
+    }
+    const before = tool.risk==='change' ? this.snapshot() : null;
+    let result;
+    try{ result=tool.run(a) || {ok:true}; }
+    catch(err){ result={ok:false, message:'Tool failed: '+err.message}; }
+    if(before && result.ok===false){ try{ this.restore(before); }catch(e){} } // a failed change leaves the design untouched
+    if(tool.risk==='change' && result.ok!==false && !result.noop){
+      this.undoStack.push({label:result.label||tool.description, state:before});
+      if(this.undoStack.length>50) this.undoStack.shift();
+      this.redoStack.length=0;
+    }
+    this.log.push({t:Date.now(), tool:name, args:a, ok:result.ok!==false, message:result.message||''});
+    if(this.log.length>200) this.log.shift();
+    return result;
+  }
+  labelToNumber(label){
+    const s=String(label).replace(/["″”\s]/g,'');
+    if(s.includes('-') && s.includes('/')){ const parts=s.split('-'), fr=parts[1].split('/'); return parseFloat(parts[0])+parseFloat(fr[0])/parseFloat(fr[1]); }
+    if(s.includes('/')){ const fr=s.split('/'); return parseFloat(fr[0])/parseFloat(fr[1]); }
+    return parseFloat(s);
+  }
+  findNps(v){
+    const num = typeof v==='number' ? v : this.labelToNumber(v);
+    if(!isFinite(num)) return -1;
+    return this.app.pipeDb.nps.findIndex(r=>Math.abs(this.labelToNumber(r.label)-num)<1e-6);
+  }
+  resolveSubtype(name){
+    const key=chatNorm(name), names=this.app.minorDb.names();
+    return names.find(x=>chatNorm(x)===key) || names.find(x=>chatNorm(x).startsWith(key)) || null;
+  }
+
+  buildRegistry(){
+    const app=this.app, env=this.env, T={};
+    const def=(name,o)=>{ T[name]=Object.assign({name},o); };
+
+    def('get_design_summary',{risk:'read', description:'Read the current design: segments, flow, friction loss, head, power and check counts.', params:{}, run:()=>{
+      const res=app.lastResult;
+      if(!res || !res.segResults || !res.segResults.length) return {ok:true, noop:true, message:'The pipeline is empty.', data:{segments:0}};
+      const checks=app.buildValidation(res);
+      const data={segments:res.segResults.length, flowM3h:res.Q_m3s*3600, frictionKPa:res.frictionPressureDropPa/1000, tdhM:res.totalDynamicHeadMDisplay,
+        brakeKW:res.brakePowerW/1000, gravityAssisted:res.isGravityAssisted, fails:checks.filter(c=>c.status==='FAIL').length, warnings:checks.filter(c=>c.status==='WARNING').length};
+      return {ok:true, message:`${data.segments} segment(s), ${data.flowM3h.toFixed(1)} m³/h, friction drop ${data.frictionKPa.toFixed(2)} kPa, ${data.fails} fail / ${data.warnings} warning.`, data};
+    }});
+
+    def('run_calculation',{risk:'read', description:'Recalculate and refresh every page.', params:{}, run:()=>{
+      if(env.click) env.click('calcBtn');
+      return {ok:true, message:'Recalculated.'};
+    }});
+
+    def('add_segment',{risk:'change', description:'Add a pipe segment at the end of the pipeline (optional size in inches, length in m, elevation change in m, name).',
+      params:{nps:'inches', lengthM:'metres', elevationM:'metres', name:'text'}, run:(a)=>{
+      let idx=null;
+      if(a.nps!=null){ idx=this.findNps(a.nps); if(idx<0) return {ok:false, message:`There is no standard ${a.nps}″ size in the ASME list.`}; }
+      if(a.lengthM!=null && !(Number(a.lengthM)>0 && Number(a.lengthM)<=100000)) return {ok:false, message:'Length must be above 0 and at most 100000 m.'};
+      if(a.elevationM!=null && !isFinite(Number(a.elevationM))) return {ok:false, message:'Elevation change must be a number.'};
+      const before=app.pipeline.length;
+      if(env.click) env.click('addSegmentBtn');
+      if(app.pipeline.length!==before+1) return {ok:false, message:'Could not add a segment.'};
+      const item=app.pipeline[app.pipeline.length-1];
+      if(idx!=null){ item.pipeStandard='ASME'; item.npsIndex=idx; item.schedule='40'; }
+      if(a.lengthM!=null) item.lengthM=Number(a.lengthM);
+      if(a.elevationM!=null) item.elevationM=Number(a.elevationM);
+      if(a.name) item.name=String(a.name).slice(0,60);
+      app.renderPipelineList(); app.recalculate();
+      return {ok:true, label:`Add pipe segment "${item.name}"`, message:`Added segment "${item.name}" (${app.pipeDb.nps[item.npsIndex].label} Sch 40, ${item.lengthM} m).`, data:{id:item.id}};
+    }});
+
+    def('add_fitting',{risk:'change', description:'Add a fitting at the end of the pipeline (type such as "gate valve", optional quantity, or a reducer/expander).',
+      params:{subtype:'fitting name', qty:'1-100', transition:'reducer/expander type'}, run:(a)=>{
+      let sub=null;
+      if(a.transition){ if(!TRANSITION_TYPES.includes(a.transition)) return {ok:false, message:'Unknown reducer/expander type.'}; }
+      else if(a.subtype){
+        sub=this.resolveSubtype(a.subtype);
+        if(!sub) return {ok:false, message:`Unknown fitting "${a.subtype}". Examples: ${app.minorDb.names().slice(0,6).join(', ')}…`};
+      }
+      const qty = a.qty!=null ? Math.round(Number(a.qty)) : 1;
+      if(!(qty>=1 && qty<=100)) return {ok:false, message:'Quantity must be between 1 and 100.'};
+      const before=app.pipeline.length;
+      if(env.click) env.click('addFittingBtn');
+      if(app.pipeline.length!==before+1) return {ok:false, message:'Could not add the fitting.'};
+      const item=app.pipeline[app.pipeline.length-1];
+      if(a.transition){ item.category='transition'; item.subtype=a.transition; }
+      else if(sub){ item.subtype=sub; }
+      item.qty=qty;
+      app.renderPipelineList(); app.recalculate();
+      return {ok:true, label:`Add fitting: ${item.subtype}`, message:`Added ${qty>1?qty+' × ':''}${item.subtype} at the end of the pipeline.`, data:{id:item.id}};
+    }});
+
+    def('add_junction',{risk:'change', description:'Add a Merge, Header, Split, Tee Branch or Manifold junction at the end of the pipeline.',
+      params:{label:'junction type'}, run:(a)=>{
+      const labels=['Merge Junction','Header Junction','Split Junction','Tee Branch Junction','Manifold Junction'];
+      const label=a.label||'Merge Junction';
+      if(!labels.includes(label)) return {ok:false, message:`Junction type must be one of: ${labels.join(', ')}.`};
+      const before=app.pipeline.length;
+      if(env.click) env.click('addJunctionBtn');
+      if(app.pipeline.length!==before+1) return {ok:false, message:'Could not add a junction.'};
+      const item=app.pipeline[app.pipeline.length-1];
+      item.label=label; item.kind=['Merge Junction','Header Junction'].includes(label)?'merge':'split'; item.mainBranchIndex=0;
+      item.branches=item.branches||[{name:'Branch A', flowM3h:0}];
+      if(label==='Tee Branch Junction') while(item.branches.length<2) item.branches.push({name:'Branch '+(item.branches.length+1), flowM3h:0});
+      app.renderPipelineList(); app.recalculate();
+      return {ok:true, label:`Add ${label}`, message:`Added a ${label} at the end of the pipeline.`, data:{id:item.id}};
+    }});
+
+    def('set_velocity_standard',{risk:'change', description:'Set the project velocity range from a template or custom min/max (m/s).',
+      params:{template:'Water Distribution | Cooling Water | Fire Water | Food & Beverage', min:'m/s', max:'m/s'}, run:(a)=>{
+      if(a.min!=null && a.max!=null){
+        const mn=Number(a.min), mx=Number(a.max);
+        if(!(mn>=0 && mn<mx && mx<=30)) return {ok:false, message:'Velocity range must satisfy 0 ≤ min < max ≤ 30 m/s.'};
+        if(env.setVelocityRange) env.setVelocityRange(mn,mx);
+        return {ok:true, label:`Velocity range ${mn}–${mx} m/s`, message:`Project velocity range set to ${mn}–${mx} m/s (Custom).`};
+      }
+      if(!a.template || !app.velocityTemplates[a.template]) return {ok:false, message:`Template must be one of: ${Object.keys(app.velocityTemplates).filter(k=>k!=='Custom').join(', ')}.`};
+      const r=app.velocityTemplates[a.template];
+      if(env.setVelocityTemplate) env.setVelocityTemplate(a.template);
+      return {ok:true, label:`Velocity standard: ${a.template}`, message:`Velocity standard set to ${a.template} (${r.vMin}–${r.vMax} m/s).`};
+    }});
+
+    def('set_units',{risk:'change', description:'Switch the display units between metric and US customary.', params:{system:'metric | us'}, run:(a)=>{
+      if(a.system!=='metric' && a.system!=='us') return {ok:false, message:'System must be "metric" or "us".'};
+      if(app.units.system===a.system) return {ok:true, noop:true, message:`Already using ${a.system==='metric'?'Metric':'US Customary'} units.`};
+      if(env.click) env.click(a.system==='metric'?'unitMetric':'unitUS');
+      return {ok:true, label:`Units: ${a.system==='metric'?'Metric':'US Customary'}`, message:`Display units switched to ${a.system==='metric'?'Metric':'US Customary'}.`};
+    }});
+
+    def('optimize_pipe_size',{risk:'read', description:'Find the smallest pipe size meeting the velocity and pressure-drop limits for a segment, and what larger sizes would save.',
+      params:{segmentId:'id (default: the segment with the largest friction loss)', pricePerKg:'optional steel price for a payback'}, run:(a)=>this.optimizeSize(a)});
+
+    def('apply_pipe_size',{risk:'change', description:'Set a segment to an ASME Sch 40 pipe size (used after optimize_pipe_size).',
+      params:{segmentId:'id', npsIndex:'index in the NPS list'}, run:(a)=>{
+      const item=app.pipeline.find(p=>p.id===a.segmentId);
+      if(!item || item.type!=='segment') return {ok:false, message:'That segment no longer exists.'};
+      const idx=Number(a.npsIndex);
+      if(!(idx>=0 && idx<app.pipeDb.nps.length)) return {ok:false, message:'Unknown pipe size.'};
+      item.pipeStandard='ASME'; item.npsIndex=idx; item.schedule='40'; item.customThicknessOverride=false;
+      app.renderPipelineList(); app.recalculate();
+      const label=app.pipeDb.nps[idx].label;
+      return {ok:true, label:`Resize "${item.name}" to ${label}`, message:`"${item.name}" is now ${label} Sch 40.`};
+    }});
+
+    def('undo',{risk:'meta', description:"Undo the assistant's last change to the design.", params:{}, run:()=>{
+      const e=this.undoStack.pop();
+      if(!e) return {ok:true, noop:true, message:'Nothing to undo.'};
+      this.redoStack.push({label:e.label, state:this.snapshot()});
+      this.restore(e.state);
+      return {ok:true, message:`Undone: ${e.label}. Say "redo" to bring it back.`};
+    }});
+    def('redo',{risk:'meta', description:'Redo the change that was just undone.', params:{}, run:()=>{
+      const e=this.redoStack.pop();
+      if(!e) return {ok:true, noop:true, message:'Nothing to redo.'};
+      this.undoStack.push({label:e.label, state:this.snapshot()});
+      this.restore(e.state);
+      return {ok:true, message:`Redone: ${e.label}.`};
+    }});
+    return T;
+  }
+
+  /** Pipe size optimiser (read-only). Sweeps ASME Sch 40 sizes for one segment at its resolved flow.
+      Recommended = smallest size inside the project velocity range AND ≤ 20 kPa/100 m. Larger sizes are shown
+      with their yearly friction-energy saving and extra steel, plus a payback only if a steel price is given. */
+  optimizeSize(a){
+    const app=this.app, res=app.lastResult, ctx=app.lastCtx;
+    if(!res || !ctx || !res.segResults || !res.segResults.length) return {ok:false, message:'There are no pipe segments to optimise yet.'};
+    let target=null;
+    if(a.segmentId) target=res.segResults.find(s=>s.id===a.segmentId);
+    if(!target && a.segmentName){ const nn=chatNorm(a.segmentName); target=res.segResults.find(s=>chatNorm(s.name)===nn); }
+    if(!target) target=res.segResults.reduce((x,y)=>y.frictionPa>x.frictionPa?y:x);
+    const item=app.pipeline.find(p=>p.id===target.id);
+    const {vMin,vMax}=app.designCriteria, g=9.80665, rho=res.rho, nu=res.nu, Q=target.Q_m3s, L=item.lengthM;
+    const dpMax=20, hours=ctx.opHours||0, tariff=ctx.elecCost||0, eff=Math.max(ctx.pumpEff||70,1)/100;
+    const energy=(hf)=>((rho*g*Q*hf/1000)/eff)*hours*tariff;
+    const steel=(od,t)=>Math.PI*(od-t)*t/1e6*7850;
+    const rows=[];
+    app.pipeDb.nps.forEach((sz,i)=>{
+      const dims=app.pipeDb.idFor(i,40), D=dims.id/1000; if(!(D>0)) return;
+      const A=Math.PI/4*D*D, V=Q/A, re=ReynoldsCalculator.compute(V,D,nu);
+      const f=FrictionFactorCalculator.compute(ctx.frictionMethod, Math.max(re,1), (item.roughnessMm/1000)/D);
+      const hf=f*(L/D)*V*V/(2*g), dp100=((rho*g*hf)/1000)/(Math.max(L,0.01)/100);
+      rows.push({index:i, label:sz.label, V, dp100, annualEnergy:energy(hf), steelKgPerM:steel(dims.od,dims.wall), inRange:V>=vMin && V<=vMax, okDp:dp100<=dpMax});
+    });
+    const dims0=app.calc.resolveSegmentDims(item);
+    const current={label:target.sizeLabel, V:target.V, dp100:(target.frictionPa/1000)/(Math.max(L,0.01)/100), annualEnergy:energy(target.majorLossM),
+      steelKgPerM: dims0.wall!=null ? steel(dims0.od,dims0.wall) : null};
+    let rec=null, noFit=false;
+    const fit=rows.filter(r=>r.inRange && r.okDp);
+    if(fit.length) rec=fit[0];
+    else { noFit=true; rec=rows.filter(r=>r.V<=vMax && r.okDp)[0] || null; }
+    const price=Number(a.pricePerKg)>0 ? Number(a.pricePerKg) : null;
+    const alternatives = rec ? rows.filter(r=>r.index>rec.index).slice(0,3).map(r=>{
+      const saving=rec.annualEnergy-r.annualEnergy, extraKg=(r.steelKgPerM-rec.steelKgPerM)*L;
+      return {index:r.index, label:r.label, V:r.V, dp100:r.dp100, annualEnergy:r.annualEnergy, inRange:r.inRange, saving, extraSteelKg:extraKg,
+        paybackYears:(price && saving>0) ? (extraKg*price)/saving : null};
+    }) : [];
+    const data={segmentId:target.id, segmentName:target.name, flowM3h:Q*3600, lengthM:L, current, recommended:rec, alternatives, noFit, limits:{vMin,vMax,dpMax}};
+    return {ok:true, message:`${target.name}: ${rec? 'recommended '+rec.label : 'no size fits the limits'} (current ${current.label}).`, data};
+  }
+}
+
 class ChatBrain{
-  constructor(app, hooks){
-    this.app=app; this.hooks=hooks||{}; this.pending=null;
+  constructor(app, hooks, tools){
+    this.app=app; this.hooks=hooks||{}; this.tools=tools||null; this.pending=null; this.lastProposal=null;
     CHAT_KB.forEach(e=>{ if(!e._k) e._k=e.k.map(chatNorm).filter(Boolean).map(s=>s.split(' ')); });
     CHAT_PAGES.forEach(p=>{ if(!p._n) p._n=p.names.map(chatNorm).map(s=>s.split(' ')); });
   }
@@ -3591,7 +3829,7 @@ class ChatBrain{
     return this.say(`Hi! I'm the <b>PressureDrop Guide</b>, a built-in assistant that works offline. I can:<br>• walk you through a calculation step by step<br>• open any page for you<br>• explain <i>your</i> live results and warnings<br>• add segments, fittings or junctions, switch units and set the velocity standard (I always ask first)<br>• answer questions about formulas, standards, pumps, VFDs and errors<br>Tap a suggestion, or the ❓ button for FAQs.`, null, 'greeting');
   }
   capabilities(){
-    return this.say(`<b>What I can do</b><br>• <b>Guide you</b> — “How do I start?”<br>• <b>Open pages</b> — “Take me to Pump Engineering”<br>• <b>Explain your results</b> — “Explain my results”, “Why is my pressure drop high?”, “What pump do I need?”, “Any errors in my design?”<br>• <b>Do simple actions</b> after you confirm — add a pipe segment, fitting or junction, switch Metric/US, set the velocity standard<br>• <b>Explain terms</b> — Reynolds number, K-factor, NPSH, BEP, affinity laws, junctions<br>• <b>Troubleshoot</b> — CSV import, mass-balance errors, empty charts, odd pump curves<br>I'm a rule-based guide for this tool, not a general AI, so I stick to PressureDrop and basic hydraulics.`, ['FAQs','Explain my results','How do I start a new calculation?'], 'capabilities');
+    return this.say(`<b>What I can do</b><br>• <b>Guide you</b> — “How do I start?”<br>• <b>Open pages</b> — “Take me to Pump Engineering”<br>• <b>Explain your results</b> — “Explain my results”, “Why is my pressure drop high?”, “What pump do I need?”, “Any errors in my design?”<br>• <b>Do simple actions</b> after you confirm — add a pipe segment (e.g. “add a 6 inch pipe 100 m long”), fitting or junction, switch Metric/US, set the velocity standard — and say “undo” to revert<br>• <b>Optimise a pipe size</b> — “Optimise my pipe size” (add “at 90 per kg” for a payback)<br>• <b>Show my tools and activity</b> — “What tools do you have?”, “Activity log”<br>• <b>Explain terms</b> — Reynolds number, K-factor, NPSH, BEP, affinity laws, junctions<br>• <b>Troubleshoot</b> — CSV import, mass-balance errors, empty charts, odd pump curves<br>I'm a rule-based guide for this tool, not a general AI, so I stick to PressureDrop and basic hydraulics.`, ['FAQs','Explain my results','How do I start a new calculation?'], 'capabilities');
   }
   faqPanel(){
     const items=CHAT_FAQ.map(f=>`<button class="chat-faq-btn" data-q="${chatEsc(f.q)}">${chatEsc(f.q)}</button>`).join('');
@@ -3616,66 +3854,157 @@ class ChatBrain{
   }
 
   tryAction(text,n){
-    const app=this.app, h=this.hooks;
-    if(/^(please )?(recalculate|re calculate|calculate|run( the)? calculation|refresh( results)?)( now)?$/.test(n)){
-      if(h.click) h.click('calcBtn');
-      return this.say('Recalculating now — every page updates automatically whenever you change an input, so this is just a manual refresh.', null, 'action:calc');
-    }
+    const app=this.app;
+    if(/^(please )?(recalculate|re calculate|calculate|run( the)? calculation|refresh( results)?)( now)?$/.test(n)) return this.runTool('run_calculation',{},null);
+    if(/^(please )?undo( that| it| last| the last (change|action))?$/.test(n)) return this.runTool('undo',{});
+    if(/^(please )?redo( that| it)?$/.test(n)) return this.runTool('redo',{});
+    if(/\b(activity log|action log|show (the )?log|what did you (do|change)|history of (changes|actions))\b/.test(n)) return this.activityLog();
+    if(/^(what|which|show|list)\b.*\btools?\b/.test(n) || /what actions can you (take|do|perform)/.test(n)) return this.toolList();
+    if(/^apply (the )?(recommended|energy saving|larger|bigger|alternative)( size| option)?$/.test(n)) return this.applyProposal(n);
     const howTo=/^(how|where|what|why|which|when)\b/.test(n) || /\bhow (do|can|to|should|would)\b/.test(n);
     if(howTo) return null;
 
     const wantsMetric=/\b(metric|si)\b/.test(n), wantsUS=/\b(to us|us customary|us units?|imperial|fps|psi|gpm)\b/.test(n);
     if(/\b(switch|change|set|use|convert|go|show|display)\b/.test(n) && wantsMetric!==wantsUS){
-      const target=wantsMetric?'metric':'us';
-      if(app.units && app.units.system===target) return this.say(`You're already using ${target==='metric'?'Metric':'US Customary'} units.`, null, 'action:units');
-      return this.ask(`Switch the display units to <b>${target==='metric'?'Metric':'US Customary'}</b>?`, ()=>{
-        if(h.click) h.click(target==='metric'?'unitMetric':'unitUS');
-        return this.say(`Done — results are now shown in ${target==='metric'?'Metric':'US Customary'} units. (Pipe-segment inputs stay metric.)`, null, 'done:units');
-      }, 'action:units');
+      const target=wantsMetric?'metric':'us', name=target==='metric'?'Metric':'US Customary';
+      if(app.units && app.units.system===target) return this.say(`You're already using ${name} units.`, null, 'action:units');
+      return this.ask(`Switch the display units to <b>${name}</b>?`, ()=>this.runTool('set_units',{system:target}), 'action:units');
     }
 
     if(/\b(set|use|change|switch|apply|select|choose|make)\b/.test(n) && /\b(velocity|velocities|standard|criteria)\b/.test(n)){
       const nums=(text.match(/\d+(?:\.\d+)?/g)||[]).map(Number);
       if(nums.length>=2 && nums[0]>=0 && nums[0]<nums[1] && nums[1]<=30){
         const a=nums[0], b=nums[1];
-        return this.ask(`Set a <b>Custom</b> project velocity range of <b>${a} – ${b} m/s</b>? Every velocity check and recommendation will use it.`, ()=>{
-          if(h.setVelocityRange) h.setVelocityRange(a,b);
-          return this.say(`Done — the project velocity range is now ${a}–${b} m/s (Custom).`, null, 'done:velocity');
-        }, 'action:velocity');
+        return this.ask(`Set a <b>Custom</b> project velocity range of <b>${a} – ${b} m/s</b>? Every velocity check and recommendation will use it.`, ()=>this.runTool('set_velocity_standard',{min:a,max:b}), 'action:velocity');
       }
       const tokens=n.split(' ');
       const tpl=CHAT_VELOCITY_NAMES.find(t=>t.words.some(w=>ChatBrain.hasPhrase(tokens, chatNorm(w).split(' '))));
       if(tpl){
         const r=app.velocityTemplates && app.velocityTemplates[tpl.name];
         const rng=r?` (${r.vMin}–${r.vMax} m/s)`:'';
-        return this.ask(`Switch the project velocity standard to <b>${chatEsc(tpl.name)}</b>${rng}? Every velocity check and recommendation will use it.`, ()=>{
-          if(h.setVelocityTemplate) h.setVelocityTemplate(tpl.name);
-          return this.say(`Done — the velocity standard is now <b>${chatEsc(tpl.name)}</b>${rng}.`, ['Explain my results'], 'done:velocity');
-        }, 'action:velocity');
+        return this.ask(`Switch the project velocity standard to <b>${chatEsc(tpl.name)}</b>${rng}? Every velocity check and recommendation will use it.`, ()=>this.runTool('set_velocity_standard',{template:tpl.name}), 'action:velocity');
       }
     }
 
     if(/\b(add|insert|create|put|append)\b/.test(n)){
-      if(/\b(junction|merge|split|manifold|branch)\b/.test(n)){
-        return this.ask(`I'll add a <b>junction</b> (a Merge Junction by default) at the end of your pipeline and open <b>Pipeline Layout</b>. You can change its type and branch flows in its card. Go ahead?`, ()=>{
-          if(h.click) h.click('addJunctionBtn'); if(h.navigate) h.navigate('pipeline');
-          return this.say('Done — a junction card was added. Set its type, the branch names and flows, and watch the mass-balance check update.', ['How do merge and split junctions work?'], 'done:addJunction');
-        }, 'action:addJunction');
+      const tokens=n.split(' ');
+      if(/\b(junction|merge|split|manifold)\b/.test(n) || (n.includes('branch') && !/tee branch/.test(n))){
+        const label=/manifold/.test(n)?'Manifold Junction':/\btee\b/.test(n)?'Tee Branch Junction':/split/.test(n)?'Split Junction':/header/.test(n)?'Header Junction':'Merge Junction';
+        return this.ask(`I'll add a <b>${label}</b> at the end of your pipeline and open <b>Pipeline Layout</b>. You can set its branch names and flows in its card. Go ahead?`,
+          ()=>{ const r=this.runTool('add_junction',{label}); if(this.hooks.navigate) this.hooks.navigate('pipeline'); return r; }, 'action:addJunction');
       }
-      if(/\b(fitting|valve|elbow|tee|strainer|reducer|expander|bend)\b/.test(n)){
-        return this.ask(`I'll add a <b>fitting</b> (a 90° standard elbow by default) at the end of your pipeline and open <b>Pipeline Layout</b>. Pick the real type — valve, strainer, reducer and so on — from its Type dropdown. Go ahead?`, ()=>{
-          if(h.click) h.click('addFittingBtn'); if(h.navigate) h.navigate('pipeline');
-          return this.say('Done — a fitting card was added. Choose its type and quantity, or type a K override.', ['Which strainer types are available?'], 'done:addFitting');
-        }, 'action:addFitting');
+      if(/\b(fitting|valve|elbow|tee|strainer|reducer|expander|bend|union|wye|contraction|expansion)\w*/.test(n)){
+        const args=this.parseFitting(n);
+        let what='a <b>fitting</b> (a 90° standard elbow by default — choose the real type in its card)';
+        if(args.transition) what=`a <b>${chatEsc(args.transition)}</b>`;
+        else if(args.subtype){ const real=this.tools&&this.tools.resolveSubtype(args.subtype); what=`${args.qty>1?args.qty+' × ':'a '}<b>${chatEsc(real||args.subtype)}</b>`; }
+        return this.ask(`I'll add ${what} at the end of your pipeline and open <b>Pipeline Layout</b>. Go ahead?`,
+          ()=>{ const r=this.runTool('add_fitting',args); if(this.hooks.navigate) this.hooks.navigate('pipeline'); return r; }, 'action:addFitting');
       }
       if(/\b(pipe|segment|line|section)\b/.test(n)){
-        return this.ask(`I'll add a new <b>pipe segment</b> at the end of your pipeline and open <b>Pipeline Layout</b>. Go ahead?`, ()=>{
-          if(h.click) h.click('addSegmentBtn'); if(h.navigate) h.navigate('pipeline');
-          return this.say('Done — a new segment (4″ Sch 40, commercial steel, 50 m) was added. Rename it and set its standard, size, length, elevation and flow in its card.', ['Which size should I use?'], 'done:addSegment');
-        }, 'action:addSegment');
+        const args={}, inches=this.parseInches(text), metres=this.parseMetres(text);
+        if(inches!=null) args.nps=inches;
+        if(metres!=null) args.lengthM=metres;
+        if(args.nps!=null && this.tools && this.tools.findNps(args.nps)<0) return this.say(`I couldn't find a standard ${args.nps}″ pipe size in the ASME list — try a size like 2, 4, 6 or 8 inch.`, null, 'action:badsize');
+        const desc=`a new <b>pipe segment</b>${args.nps!=null?` (${args.nps}″`+(args.lengthM!=null?`, ${args.lengthM} m long)`:')'):(args.lengthM!=null?` (${args.lengthM} m long)`:'')}`;
+        return this.ask(`I'll add ${desc} at the end of your pipeline and open <b>Pipeline Layout</b>. Go ahead?`,
+          ()=>{ const r=this.runTool('add_segment',args); if(this.hooks.navigate) this.hooks.navigate('pipeline'); return r; }, 'action:addSegment');
       }
     }
     return null;
+  }
+
+  runTool(name,args,chips){
+    if(!this.tools) return this.say('Tools are not available in this session.');
+    const r=this.tools.call(name,args||{});
+    if(r.ok===false) return this.say('⚠ '+chatEsc(r.message||'That did not work.'), null, 'tool-error:'+name);
+    const tool=this.tools.registry[name];
+    let body = r.html!=null ? r.html : chatEsc(r.message||'Done.');
+    const changed = tool.risk==='change' && !r.noop;
+    if(changed) body+='<br><span style="opacity:.75">Say “undo” to revert this.</span>';
+    if(tool.risk!=='meta') body+=`<br><span style="opacity:.6;font-size:11px;">🔧 ${chatEsc(name)}(${chatEsc(JSON.stringify(args||{}))})</span>`;
+    return this.say(body, chips || (changed ? ['Undo','Explain my results'] : null), 'done:'+name);
+  }
+
+  parseInches(text){
+    let m=text.match(/(?:(\d+)[\s-]+)?(\d+)\/(\d+)\s*(?:inch(?:es)?|in\b|"|″)/i);
+    if(m) return (m[1]?parseFloat(m[1]):0)+parseFloat(m[2])/parseFloat(m[3]);
+    m=text.match(/(\d+(?:\.\d+)?)\s*-?\s*(?:inch(?:es)?|in\b|"|″)/i);
+    return m ? parseFloat(m[1]) : null;
+  }
+  parseMetres(text){ const m=text.match(/(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)\b/i); return m ? parseFloat(m[1]) : null; }
+  parseQty(n){
+    const words={one:1,two:2,three:3,four:4,five:5,six:6};
+    const m=n.match(/\b(\d{1,2}|one|two|three|four|five|six)\s+(?:[a-z]+\s+){0,2}?(elbow|valve|tee|strainer|bend|union|fitting|reducer|expander)/);
+    if(!m) return null;
+    const v=words[m[1]]!=null ? words[m[1]] : parseInt(m[1],10);
+    return v>=1 && v<=100 ? v : null;
+  }
+  parseFitting(n){
+    const tokens=n.split(' '), args={};
+    if(/\b(reducer|reduction|contraction)\b/.test(n)) args.transition=/eccentric/.test(n)?'Eccentric Reducer':/sudden/.test(n)?'Sudden Contraction':'Concentric Reducer';
+    else if(/\b(expander|expansion)\b/.test(n)) args.transition=/eccentric/.test(n)?'Eccentric Expander':/sudden/.test(n)?'Sudden Expansion':'Concentric Expander';
+    else {
+      for(const pair of CHAT_FITTING_WORDS){
+        if(ChatBrain.hasPhrase(tokens, chatNorm(pair[0]).split(' '))){
+          args.subtype = /dirty/.test(n) ? pair[1].replace('(Clean)','(Dirty)') : pair[1];
+          break;
+        }
+      }
+    }
+    const q=this.parseQty(n); if(q) args.qty=q;
+    return args;
+  }
+
+  optimizeReply(n){
+    const s=this.snap(); if(!s) return this.noData();
+    const tokens=n.split(' ');
+    let segId=null, bestLen=0;
+    s.res.segResults.forEach(x=>{
+      const ph=chatNorm(x.name).split(' ').filter(Boolean);
+      if(ph.length && ph.join(' ').length>bestLen && ChatBrain.hasPhrase(tokens,ph)){ segId=x.id; bestLen=ph.join(' ').length; }
+    });
+    const pm=n.match(/(\d+(?:\.\d+)?)\s*(?:per\s+)?kg\b/);
+    const args={}; if(segId) args.segmentId=segId; if(pm) args.pricePerKg=parseFloat(pm[1]);
+    const r=this.tools.call('optimize_pipe_size',args);
+    if(r.ok===false) return this.say('⚠ '+chatEsc(r.message), null, 'tool-error:optimize_pipe_size');
+    const d=r.data, cur=this.app.units.labels().cost.split('/')[0];
+    const row=(x)=>`<b>${chatEsc(x.label)}</b>: ${x.V.toFixed(2)} m/s · ${x.dp100.toFixed(1)} kPa/100 m · friction energy ${x.annualEnergy.toFixed(0)} ${cur}/yr`;
+    let html=`<b>Pipe size check — ${chatEsc(d.segmentName)}</b><br>Flow ${d.flowM3h.toFixed(1)} m³/h over ${d.lengthM} m · limits: ${d.limits.vMin}–${d.limits.vMax} m/s and ≤ ${d.limits.dpMax} kPa per 100 m<br><br>Current ${row(d.current)}<br>`;
+    let same=false;
+    if(d.recommended){
+      same=d.recommended.label===d.current.label;
+      html+=`${d.noFit?'🟠':'✅'} Recommended ${row(d.recommended)}${same?' — this is your current size':''}<br>`;
+      if(d.noFit) html+='<i>No standard size meets both the velocity range and the pressure-drop limit at this flow; this is the smallest that stays under the maximum velocity and pressure-drop limit.</i><br>';
+      if(d.alternatives.length) html+='<br><b>Larger options (compared with the recommended size):</b><br>'+d.alternatives.map(a=>`• ${chatEsc(a.label)}: saves ${a.saving.toFixed(0)} ${cur}/yr, +${a.extraSteelKg.toFixed(0)} kg steel, ${a.V.toFixed(2)} m/s${a.inRange?'':' (below your minimum velocity)'}${a.paybackYears!=null?` · payback ${a.paybackYears.toFixed(1)} yr`:''}`).join('<br>');
+    } else html+='No standard size meets these limits at this flow.<br>';
+    html+='<br><span style="opacity:.7;font-size:11px;">Sch 40 steel sweep. Energy = pump power needed to overcome this segment\'s friction × your operating hours × tariff. Add “at 90 per kg” to your request to get a payback.</span>';
+    this.lastProposal={segmentId:d.segmentId, segmentName:d.segmentName,
+      rec:(d.recommended && !same)?{index:d.recommended.index,label:d.recommended.label}:null,
+      alt:d.alternatives[0]?{index:d.alternatives[0].index,label:d.alternatives[0].label}:null};
+    const chips=[]; if(this.lastProposal.rec) chips.push('Apply recommended size'); if(this.lastProposal.alt) chips.push('Apply energy-saving size'); chips.push('Activity log');
+    return this.say(html, chips, 'dyn:optimize');
+  }
+  applyProposal(n){
+    const p=this.lastProposal, wantAlt=/energy|larger|bigger|alternative/.test(n);
+    const pick = p && (wantAlt ? p.alt : p.rec);
+    if(!pick) return this.say('Ask me to “optimise my pipe size” first, so I have a proposal to apply.', ['Optimise my pipe size'], 'dyn:noproposal');
+    return this.ask(`Change <b>${chatEsc(p.segmentName)}</b> to <b>${chatEsc(pick.label)}</b> Sch 40 (ASME B36.10)? Any custom thickness on that segment will be switched off.`,
+      ()=>this.runTool('apply_pipe_size',{segmentId:p.segmentId, npsIndex:pick.index}), 'action:applySize');
+  }
+  activityLog(){
+    const L=this.tools ? this.tools.log.slice(-10).reverse() : [];
+    if(!L.length) return this.say("Nothing yet — I haven't used any tools in this session.", null, 'log');
+    const rows=L.map(e=>{
+      const t=new Date(e.t).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+      return `${e.ok?'✓':'✗'} ${t} · <b>${chatEsc(e.tool)}</b> — ${chatEsc(e.message||'')}`;
+    });
+    return this.say(`<b>Activity log</b> (latest first)<br>${rows.join('<br>')}`, ['Undo','Redo'], 'log');
+  }
+  toolList(){
+    const icon={read:'🔍', change:'✏️', meta:'↩️'};
+    const rows=this.tools.list().map(t=>`${icon[t.risk]||''} <b>${chatEsc(t.name)}</b> — ${chatEsc(t.description)}`);
+    return this.say(`<b>Tools I can use</b><br>🔍 read-only · ✏️ changes the design (I ask first, and you can undo) · ↩️ undo/redo<br><br>${rows.join('<br>')}`, ['Activity log','What can you do?'], 'tools');
   }
 
   tryNavigation(n,tokens){
@@ -3692,6 +4021,7 @@ class ChatBrain{
   }
 
   tryDynamic(n){
+    if(/\b(optimi[sz]e|optimi[sz]ation|right size|best size|best pipe size|resize|downsize|upsize)\b/.test(n)) return this.optimizeReply(n);
     if((/\b(pressure|head)\b.*\b(drop|loss)/.test(n) && /\b(high|large|big|huge|too|excessive|reduce|lower|cut|decrease|minimi[sz]e)\b/.test(n))
        || /\b(biggest|largest|main|major) (loss|source)/.test(n) || /^where (is|are) (the )?(loss|losses)/.test(n)) return this.whyPressureHigh();
     if(/\b(my|each|every|all|segment)\b.*\b(velocity|velocities)\b/.test(n) && !/(colour|color|limit|standard|range|criteria|change|set)/.test(n)) return this.velocitySummary();
@@ -3787,12 +4117,16 @@ class ChatBrain{
 class ChatUI{
   constructor(app){
     this.app=app;
-    this.brain=new ChatBrain(app,{
+    const env={
       navigate:(id)=>app.setView(id),
       click:(id)=>{ const el=document.getElementById(id); if(el) el.click(); },
       setVelocityTemplate:(name)=>{ const sel=document.getElementById('velocityTemplate'); if(sel){ sel.value=name; sel.dispatchEvent(new Event('change')); } },
-      setVelocityRange:(a,b)=>{ const mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(mn&&mx){ mn.value=a; mn.dispatchEvent(new Event('input')); mx.value=b; mx.dispatchEvent(new Event('input')); } }
-    });
+      setVelocityRange:(a,b)=>{ const mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(mn&&mx){ mn.value=a; mn.dispatchEvent(new Event('input')); mx.value=b; mx.dispatchEvent(new Event('input')); } },
+      syncVelocityInputs:(dc)=>{ const t=document.getElementById('velocityTemplate'), mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(t) t.value=dc.template; if(mn) mn.value=dc.vMin; if(mx) mx.value=dc.vMax; }
+    };
+    this.tools=new AgentTools(app,env);
+    window.pdTools=this.tools;
+    this.brain=new ChatBrain(app,env,this.tools);
     this.fab=document.getElementById('chatFab'); this.panel=document.getElementById('chatPanel');
     this.msgs=document.getElementById('chatMessages'); this.chips=document.getElementById('chatChips'); this.input=document.getElementById('chatInput');
     this.key='pd_chat_v1';
@@ -3811,6 +4145,7 @@ class ChatUI{
   bind(){
     this.fab.addEventListener('click',()=>this.toggle());
     document.getElementById('chatCloseBtn').addEventListener('click',()=>this.toggle(false));
+    document.getElementById('chatUndoBtn').addEventListener('click',()=>this.submit('Undo'));
     document.getElementById('chatFaqBtn').addEventListener('click',()=>this.showBot(this.brain.faqPanel()));
     document.getElementById('chatClearBtn').addEventListener('click',()=>{
       this.history=[]; this.save(); this.msgs.innerHTML=''; this.brain.pending=null;
