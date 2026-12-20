@@ -3313,6 +3313,7 @@ class PressureDropApp{
       proposedData.push(Math.max(shutoffH*(1-0.5*Math.pow(q/qMax,2)),0).toFixed(2));
     }
     const uploadedPts=this.pumpCurvePoints.filter(p=>p.Q!=null && p.H!=null && !isNaN(p.Q) && !isNaN(p.H));
+    const scanMax=Math.max(qMax, ...uploadedPts.map(p=>p.Q)); // scan the pump's whole flow range for crossings (an oversized pump crosses beyond 2x the duty flow)
     const dashOutsideRange=(pts)=>(ctxSeg)=>{
       const q0=parseFloat(labels[ctxSeg.p0DataIndex]), q1=parseFloat(labels[ctxSeg.p1DataIndex]);
       return (PumpEngine.isExtrapolated(pts,q0) || PumpEngine.isExtrapolated(pts,q1)) ? [6,4] : undefined;
@@ -3326,7 +3327,7 @@ class PressureDropApp{
     if(uploadedData) datasets.push({label:'Uploaded/Manual Pump Curve (dashed = extrapolated)', data:uploadedData, borderColor:'#2ECC71', fill:false, tension:0.15, segment:{borderDash:dashOutsideRange(uploadedPts)}});
     this.charts.render('chartPumpCompare',{type:'line',data:{labels,datasets}, options:this._lineOpts(th,'Flow (m³/h)','Head (m)')});
 
-    const opPoint = uploadedPts.length>=2 ? PumpEngine.findIntersection(uploadedPts, sysHeadFn, qMax) : null;
+    const opPoint = uploadedPts.length>=2 ? PumpEngine.findIntersection(uploadedPts, sysHeadFn, scanMax) : null;
     this.el('opPointKpis').innerHTML = opPoint ? `
       <div class="kpi-card"><div class="kpi-label">Operating Flow</div><div class="kpi-value">${opPoint.Q.toFixed(1)}<span class="kpi-unit">m³/h</span></div></div>
       <div class="kpi-card"><div class="kpi-label">Operating Head</div><div class="kpi-value">${opPoint.H.toFixed(2)}<span class="kpi-unit">m</span></div></div>
@@ -3352,7 +3353,7 @@ class PressureDropApp{
     const currentHz=parseFloat(this.el('pumpCurrentHz').value)||50;
     if(uploadedPts.length>=2){
       const scaledCurrent=PumpEngine.scaleToFrequency(uploadedPts, ratedHz, currentHz);
-      const opCurrent=PumpEngine.findIntersection(scaledCurrent, sysHeadFn, qMax*1.5);
+      const opCurrent=PumpEngine.findIntersection(scaledCurrent, sysHeadFn, scanMax*1.5);
       this.el('vfdResultKpis').innerHTML = opCurrent ? `
         <div class="kpi-card"><div class="kpi-label">Current Flow</div><div class="kpi-value">${opCurrent.Q.toFixed(1)}<span class="kpi-unit">m³/h</span></div></div>
         <div class="kpi-card"><div class="kpi-label">Current Head</div><div class="kpi-value">${opCurrent.H.toFixed(2)}<span class="kpi-unit">m</span></div></div>
@@ -3375,7 +3376,7 @@ class PressureDropApp{
       this.charts.render('chartVfdFreq',{type:'line',data:{labels:mfLabels,datasets:mfDatasets}, options:this._lineOpts(th,'Flow (m³/h)','Head (m)')});
 
       const scaled50=PumpEngine.scaleToFrequency(uploadedPts, ratedHz, 50);
-      const op50=PumpEngine.findIntersection(scaled50, sysHeadFn, qMax*1.5);
+      const op50=PumpEngine.findIntersection(scaled50, sysHeadFn, scanMax*1.5);
       if(op50 && opCurrent && op50.P!=null && opCurrent.P!=null){
         const powerReductionKw=op50.P-opCurrent.P;
         const opHours=ctx.opHours||0, elecCost=ctx.elecCost||0;
@@ -3393,12 +3394,12 @@ class PressureDropApp{
       let suggested=null;
       for(let hz=30; hz<=60; hz+=0.5){
         const scaled=PumpEngine.scaleToFrequency(uploadedPts, ratedHz, hz);
-        const op=PumpEngine.findIntersection(scaled, sysHeadFn, qMax*1.5);
+        const op=PumpEngine.findIntersection(scaled, sysHeadFn, scanMax*1.5);
         if(op && op.Q>=requiredQ_m3h*0.98){ suggested=hz; break; }
       }
       if(suggested!=null){
         const scaledSug=PumpEngine.scaleToFrequency(uploadedPts, ratedHz, suggested);
-        const opSug=PumpEngine.findIntersection(scaledSug, sysHeadFn, qMax*1.5);
+        const opSug=PumpEngine.findIntersection(scaledSug, sysHeadFn, scanMax*1.5);
         const savingVs50=(op50 && opSug && op50.P!=null && opSug.P!=null)? (op50.P-opSug.P)*(ctx.opHours||0)*(ctx.elecCost||0) : null;
         this.el('vfdRecommendation').innerHTML=`
           <div class="alert alert-pass">
@@ -3454,7 +3455,10 @@ const CHAT_FAQ=[
   {id:'saveexport', q:'How do I save a project or export a report?'},
   {id:'differ', q:'Why might my results differ from other software?'},
   {id:'privacy', q:'Is my data stored anywhere?'},
-  {id:'drawing', q:'Can you read my P&ID or drawing?'}
+  {id:'drawing', q:'Can you read my P&ID or drawing?'},
+  {id:'review', q:'How does the design review and fix plan work?'},
+  {id:'whatif', q:'How do what-if scenarios work?'},
+  {id:'pumpadvice', q:'How does the pump and VFD advisor work?'}
 ];
 
 const CHAT_KB=[
@@ -3502,6 +3506,15 @@ const CHAT_KB=[
    a:`<b>Your data</b><br>Everything stays in your browser — saved projects use this browser's local storage and nothing you enter is sent to a server. Clearing site data (or <b>Settings → Clear</b>) removes it. Charts load the Chart.js library from the internet, so they need a connection; this assistant itself works offline.`},
   {id:'drawing', k:['p id','pid','drawing','sketch','image recognition','read my drawing','detect pipes','scan drawing','photo of','recognise','recognize','ai detect'],
    a:`<b>Drawings and P&amp;IDs</b><br>No — automatic reading of drawings, sketches or P&amp;IDs isn't built, because it needs real computer-vision AI that a standalone page can't provide honestly. You enter the layout in Pipeline Layout instead. For pump datasheets, a PNG/JPG can be attached as an on-screen reference while you type the curve points, or you can import a CSV.`},
+  {id:'review', k:['design review','fix plan','review work','auto fix','autofix','fix problems'],
+   a:`<b>Design review and fix plan</b><br>Say “review my design”. I check every segment's velocity against your project standard, every junction's mass balance, and all the design checks. For each problem I show either an <b>automatic fix</b> (resize a pipe to the smallest size that meets your limits, or rebalance a split junction's main-line flow) or what you need to decide. If there are automatic fixes I ask once, apply them all as <b>one undoable step</b>, then re-check and show before and after. IS 1239, PPR and custom-bore segments are never resized automatically.`,
+   chips:['Review my design','Undo']},
+  {id:'whatif', k:['what if scenarios','what if work','simulate changes','scenario change','keep this change'],
+   a:`<b>What-if scenarios</b><br>Say, for example, “What if the flow goes up 20%?”, “What if I use schedule 80?”, “What if every pipe is one size larger?” or “What if the pipe is 10% longer?”. I test the change on a <b>copy</b> of your design — nothing changes — and compare friction loss, pump head, power, yearly energy cost, highest velocity and the design checks, listing any new problems. Then say “keep this change” to apply it (undoable) or “discard”. Flow changes scale the main flow, manual segment flows and junction branch flows together.`,
+   chips:['What if the flow goes up 20%?','What if I use schedule 80?']},
+  {id:'pumpadvice', k:['pump advisor','pump suitable','vfd advisor','pump check','suggest frequency','vfd frequency advice'],
+   a:`<b>Pump and VFD advisor</b><br>Enter or import your pump curve on <b>Pump Engineering</b>, then ask “Is my pump suitable?” or “What VFD frequency should I use?”. I check the pump against your required duty (PASS / WARNING / FAIL) and give the operating point and its distance from BEP, the lowest frequency (30–60 Hz) that still delivers the flow, the yearly energy saving against 50 Hz, a motor size (shaft power at the operating point + 15%), and the NPSH margin when the data allows. Without a curve I still give the duty and a motor size.`,
+   chips:['Is my pump suitable?','What VFD frequency should I use?']},
   {id:'darcy', k:['darcy','weisbach','head loss formula','major loss','pressure drop formula','how is pressure drop calculated','formula','equation','pressure drop'],
    a:`<b>Darcy–Weisbach</b><br>Head loss in a straight pipe: h<sub>f</sub> = f·(L/D)·(V²/2g), and the pressure loss is ΔP = ρ·g·h<sub>f</sub>. It is applied to every segment using that segment's own diameter, flow and roughness; fittings add h<sub>m</sub> = K·V²/2g.`},
   {id:'reynolds', k:['reynolds','laminar','turbulent','transitional','flow regime'],
@@ -3548,6 +3561,25 @@ const CHAT_VELOCITY_NAMES=[
    meta (undo/redo). A future LLM agent will call exactly these tools — it never
    does the maths itself; the calculation engine does.
    ========================================================================== */
+/* What the assistant can do + what changed in each update. Updated together with every step,
+   so the chatbot always describes itself accurately. The tool count shown to the user is read
+   from the live tool registry, never typed by hand. */
+const CHAT_SKILLS=[
+  {icon:'🧭', name:'Guide and explain', items:['Step-by-step help — “How do I start?”','Open any page — “Take me to Pump Engineering”','Explain terms, formulas, standards and errors (tap ❓ for the FAQs)']},
+  {icon:'📊', name:'Read your live design', items:['“Explain my results”','“Why is my pressure drop high?”','“Any errors in my design?”','“What pump do I need?”']},
+  {icon:'✏️', name:'Build and change (asks first, undo any time)', items:['Add a pipe segment — “add a 6 inch pipe 100 m long”','Add fittings — “add 2 gate valves”, “add a dirty Y strainer”, “add a reducer”','Add a merge / split junction','Switch Metric / US units and set the velocity standard']},
+  {icon:'🎯', name:'Optimise', items:['“Optimise my pipe size” — smallest size that meets your limits, plus what larger sizes save','Add a steel price for a payback — “Optimise my pipe size at 90 per kg”']},
+  {icon:'🩺', name:'Review and fix', items:['“Review my design” — finds problems, proposes fixes, applies them as one undoable step, then re-checks']},
+  {icon:'🔮', name:'What-if scenarios', items:['“What if the flow goes up 20%?” · “…schedule 80?” · “…one size larger?”','Tested on a copy — then “keep this change” or “discard”']},
+  {icon:'⚙️', name:'Pump and VFD advisor', items:['“Is my pump suitable?”','“What VFD frequency should I use?” — with yearly saving and motor size']},
+  {icon:'🛟', name:'Safety and transparency', items:['“Undo” / “Redo” (also the ↩ button)','“Activity log” — everything I did','“What tools do you have?”']}
+];
+const CHAT_UPDATES=[
+  {v:1, title:'Built-in guide', text:'Step-by-step help, page navigation, FAQs and plain-language explanations of your live results.'},
+  {v:2, title:'Tools, undo and the pipe-size optimiser', text:'Every action became a named tool. Changes ask first and can be undone; activity log; “Optimise my pipe size”.'},
+  {v:3, title:'Design reviewer, what-if scenarios and pump advisor', text:'“Review my design” proposes fixes you approve as one undoable step; “What if…” tests changes on a copy of your design; “Is my pump suitable?” checks your pump curve and VFD options.'}
+];
+
 const CHAT_FITTING_WORDS=[
   ['gate valve','Gate Valve (Open)'],['globe valve','Globe Valve (Open)'],['ball valve','Ball Valve (Open)'],['butterfly valve','Butterfly Valve (Open)'],
   ['angle valve','Angle Valve (Open)'],['swing check','Check Valve – Swing'],['lift check','Check Valve – Lift'],['check valve','Check Valve – Swing'],
@@ -3565,7 +3597,8 @@ class AgentTools{
   list(){ return Object.values(this.registry).map(t=>({name:t.name, risk:t.risk, description:t.description, params:t.params||{}})); }
   snapshot(){
     const app=this.app;
-    return JSON.parse(JSON.stringify({pipeline:app.pipeline, designCriteria:app.designCriteria, units:app.units.system}));
+    const flow=this.env.getFlowState ? this.env.getFlowState() : null;
+    return JSON.parse(JSON.stringify({pipeline:app.pipeline, designCriteria:app.designCriteria, units:app.units.system, flow}));
   }
   restore(st){
     const app=this.app, env=this.env;
@@ -3573,6 +3606,7 @@ class AgentTools{
     Object.assign(app.designCriteria, st.designCriteria);
     if(env.syncVelocityInputs) env.syncVelocityInputs(app.designCriteria);
     if(app.units.system!==st.units && env.click) env.click(st.units==='metric'?'unitMetric':'unitUS');
+    if(st.flow && env.setFlowState) env.setFlowState(st.flow);
     app.renderPipelineList(); app.recalculate();
   }
   call(name, args){
@@ -3735,6 +3769,61 @@ class AgentTools{
       this.restore(e.state);
       return {ok:true, message:`Redone: ${e.label}.`};
     }});
+    def('review_design',{risk:'read', description:'Review the design — velocity, junction balance and every check — with a proposed automatic fix for each problem that can be fixed safely.', params:{}, run:()=>this.reviewDesign()});
+
+    def('balance_junction',{risk:'change', description:"Make a split junction balance by setting its main-line branch to the incoming flow minus the other branches.", params:{junctionId:'id'}, run:(a)=>{
+      const item=app.pipeline.find(p=>p.id===a.junctionId && p.type==='junction');
+      if(!item || item.kind!=='split') return {ok:false, message:'That is not a split junction.'};
+      const jr=(app.lastResult.junctionResults||[]).find(j=>j.id===item.id);
+      if(!jr) return {ok:false, message:'Junction results are not available yet.'};
+      const mainIdx=(item.mainBranchIndex!=null && item.branches[item.mainBranchIndex]) ? item.mainBranchIndex : 0;
+      const others=item.branches.reduce((s,b,i)=>i===mainIdx ? s : s+(b.flowM3h||0), 0);
+      const need=jr.incomingTotalM3h-others;
+      if(need<0) return {ok:false, message:`The other branches of "${item.label}" already exceed the incoming ${jr.incomingTotalM3h.toFixed(2)} m³/h — lower them yourself.`};
+      if(Math.abs((item.branches[mainIdx].flowM3h||0)-need)<0.005) return {ok:true, noop:true, message:`"${item.label}" is already balanced.`};
+      item.branches[mainIdx].flowM3h=Math.round(need*1000)/1000;
+      app.renderPipelineList(); app.recalculate();
+      return {ok:true, label:`Balance ${item.label}`, message:`"${item.label}": main-line branch set to ${item.branches[mainIdx].flowM3h} m³/h so the branches add up to ${jr.incomingTotalM3h.toFixed(2)} m³/h.`};
+    }});
+
+    def('fit_pipe_size',{risk:'change', description:'Resize a segment to the smallest ASME Sch 40 size that meets the velocity range and the 20 kPa/100 m limit.', params:{segmentId:'id'}, run:(a)=>{
+      const item=app.pipeline.find(p=>p.id===a.segmentId && p.type==='segment');
+      if(!item || !app.lastResult.segResults.find(s=>s.id===a.segmentId)) return {ok:false, message:'That segment no longer exists.'};
+      const o=this.optimizeSize({segmentId:a.segmentId}); if(o.ok===false) return o;
+      const rec=o.data.recommended;
+      if(!rec) return {ok:false, message:`No standard size meets the limits for "${item.name}" at its flow.`};
+      if(item.npsIndex===rec.index && (!item.pipeStandard || item.pipeStandard==='ASME')) return {ok:true, noop:true, message:`"${item.name}" is already ${rec.label}.`};
+      item.pipeStandard='ASME'; item.npsIndex=rec.index; item.schedule='40'; item.customThicknessOverride=false;
+      app.renderPipelineList(); app.recalculate();
+      return {ok:true, label:`Resize "${item.name}" to ${rec.label}`, message:`"${item.name}" resized to ${rec.label} Sch 40.`};
+    }});
+
+    def('apply_fix_plan',{risk:'change', description:'Apply a list of fixes from review_design as ONE undoable step (only junction balancing and pipe resizing are allowed in a plan).', params:{fixes:'list of {tool, args}'}, run:(a)=>{
+      const fixes=Array.isArray(a.fixes) ? a.fixes : [];
+      if(!fixes.length) return {ok:false, message:'The fix plan is empty.'};
+      const allowed=['balance_junction','fit_pipe_size'];
+      if(fixes.some(f=>!allowed.includes(f.tool))) return {ok:false, message:'A fix plan may only contain: '+allowed.join(', ')+'.'};
+      const before=this.stats(app.lastResult, app.pipeline);
+      const ordered=[...fixes].sort((x,y)=>(x.tool==='balance_junction'?0:1)-(y.tool==='balance_junction'?0:1)); // balance first: it changes downstream flows
+      const steps=[];
+      for(const f of ordered){
+        const r=this.registry[f.tool].run(f.args||{});
+        this.log.push({t:Date.now(), tool:f.tool, args:f.args||{}, ok:r.ok!==false, message:r.message||''});
+        if(r.ok===false) return {ok:false, message:`Stopped at ${f.tool}: ${r.message} — nothing was changed.`};
+        steps.push({tool:f.tool, noop:!!r.noop, message:r.message});
+      }
+      const after=this.stats(app.lastResult, app.pipeline);
+      const done=steps.filter(s=>!s.noop).length;
+      return {ok:true, noop:done===0, label:`Apply ${done} review fix(es)`, message:`Applied ${done} fix(es). Checks: ${before.fails} fail / ${before.warnings} warning → ${after.fails} fail / ${after.warnings} warning.`, data:{steps, before, after}};
+    }});
+
+    def('what_if',{risk:'read', description:'Test a change on a COPY of the design — flow %, schedule, pipe size step, length % — and compare it with the current design. Nothing is changed.',
+      params:{flowPct:'% (e.g. 20 or -10)', flowM3h:'m³/h', schedule:'5…160 or XXS', sizeStep:'±1…3 sizes', lengthPct:'%'}, run:(a)=>this.whatIf(a)});
+
+    def('apply_scenario',{risk:'change', description:'Apply a what-if change to the real design (same arguments as what_if).',
+      params:{flowPct:'%', flowM3h:'m³/h', schedule:'5…160 or XXS', sizeStep:'±1…3 sizes', lengthPct:'%'}, run:(a)=>this.applyScenario(a)});
+
+    def('pump_advice',{risk:'read', description:'Check the pump curve against the required duty: verdict, operating point, BEP distance, suggested VFD frequency, yearly saving, motor size and NPSH margin.', params:{}, run:()=>this.pumpAdvice()});
     return T;
   }
 
@@ -3777,11 +3866,176 @@ class AgentTools{
     const data={segmentId:target.id, segmentName:target.name, flowM3h:Q*3600, lengthM:L, current, recommended:rec, alternatives, noFit, limits:{vMin,vMax,dpMax}};
     return {ok:true, message:`${target.name}: ${rec? 'recommended '+rec.label : 'no size fits the limits'} (current ${current.label}).`, data};
   }
+  /* ---------- helpers shared by review / what-if / pump advice ---------- */
+  stats(res, pipeline){
+    const app=this.app, saved=app.pipeline; let checks;
+    app.pipeline=pipeline;
+    try{ checks=app.buildValidation(res); } finally{ app.pipeline=saved; }
+    const bad=checks.filter(c=>c.status==='FAIL' || c.status==='WARNING');
+    return {frictionKPa:res.frictionPressureDropPa/1000, tdhM:res.totalDynamicHeadMDisplay, brakeKW:res.brakePowerW/1000, annualCost:res.annualCost,
+      maxV:Math.max(...res.segResults.map(s=>s.V)), gravity:res.isGravityAssisted,
+      fails:bad.filter(c=>c.status==='FAIL').length, warnings:bad.filter(c=>c.status==='WARNING').length, issues:bad.map(c=>({status:c.status, msg:c.msg}))};
+  }
+
+  reviewDesign(){
+    const app=this.app, res=app.lastResult;
+    if(!res || !res.segResults || !res.segResults.length) return {ok:true, noop:true, message:'The pipeline is empty — nothing to review.', data:{findings:[], fixes:[], counts:{fail:0, warning:0}}};
+    const {vMin, vMax}=app.designCriteria, findings=[], fixes=[];
+    (res.junctionResults||[]).forEach(j=>{
+      if(j.massBalance.status!=='ERROR') return;
+      const item=app.pipeline.find(p=>p.id===j.id);
+      let fix=null, manual=null;
+      if(j.kind==='split' && item){
+        const mainIdx=(item.mainBranchIndex!=null && item.branches[item.mainBranchIndex]) ? item.mainBranchIndex : 0;
+        const others=item.branches.reduce((s,b,i)=>i===mainIdx ? s : s+(b.flowM3h||0), 0), need=j.incomingTotalM3h-others;
+        if(need>=0) fix={tool:'balance_junction', args:{junctionId:j.id}, description:`Set the main-line branch of "${j.label}" to ${need.toFixed(2)} m³/h so the branches add up to the incoming ${j.incomingTotalM3h.toFixed(2)} m³/h`};
+        else manual='The other branches already exceed the incoming flow — lower them yourself.';
+      } else manual='Check the branch flows and the expected header flow — one of them is wrong, and I cannot tell which.';
+      findings.push({severity:'FAIL', title:`${j.label}: mass balance`, detail:j.massBalance.msg, fix, manual});
+      if(fix) fixes.push(fix);
+    });
+    const flagged=new Set();
+    const consider=(s,status,title,detail)=>{
+      const item=app.pipeline.find(p=>p.id===s.id);
+      const asme=item && (!item.pipeStandard || item.pipeStandard==='ASME') && item.schedule!=='custom' && item.npsIndex!=='custom';
+      let fix=null, manual=null;
+      if(asme){
+        const o=this.optimizeSize({segmentId:s.id}), rec=o.ok!==false && o.data.recommended;
+        if(rec && rec.index!==item.npsIndex) fix={tool:'fit_pipe_size', args:{segmentId:s.id}, description:`Resize "${s.name}" from ${s.sizeLabel} to ${rec.label} Sch 40 — the smallest size that meets your limits`};
+        else if(!rec) manual='No standard size meets your velocity range and pressure-drop limit at this flow — change the flow or relax the limits.';
+        else manual='This is already the best standard size — change the flow or the velocity standard.';
+      } else manual='This segment uses IS 1239, PPR or a custom bore, so I will not resize it automatically — choose a size yourself.';
+      findings.push({severity:status, title, detail, fix, manual});
+      if(fix) fixes.push(fix);
+      flagged.add(s.id);
+    };
+    res.segResults.forEach(s=>{
+      const st=ValidationEngine.velocityCheck(s.name, s.V, vMin, vMax);
+      if(st.status!=='PASS') consider(s, st.status, `${s.name}: velocity ${s.V.toFixed(2)} m/s`, st.msg);
+    });
+    res.segResults.forEach(s=>{
+      if(flagged.has(s.id)) return;
+      const dp=(s.frictionPa/1000)/(Math.max(s.lengthM,0.01)/100);
+      if(dp>20) consider(s, dp>50?'FAIL':'WARNING', `${s.name}: pressure drop ${dp.toFixed(1)} kPa/100 m`, `Friction pressure drop ${dp.toFixed(2)} kPa/100 m in this pipe is ${dp>50?'excessive':'high'} (limit 20).`);
+    });
+    const jLabels=(res.junctionResults||[]).map(j=>j.label);
+    app.buildValidation(res).filter(c=>c.status==='FAIL' || c.status==='WARNING').forEach(c=>{
+      if(/: velocity [\d.]+ m\/s/.test(c.msg)) return;
+      if(jLabels.some(l=>c.msg.startsWith(l+':'))) return;
+      const isDp=/^Friction pressure drop/.test(c.msg);
+      if(isDp && flagged.size) return; // already covered by the per-pipe findings above
+      const title=isDp ? 'System pressure drop' : ((c.msg.includes(':') && c.msg.split(':')[0].length<=40) ? c.msg.split(':')[0] : c.msg.split(/ — |\. /)[0].slice(0,60));
+      findings.push({severity:c.status, title, detail:c.msg, fix:null,
+        manual:isDp ? 'See the Loss Breakdown page — fittings or elevation are probably the main cause, and that needs your judgement.' : 'This needs your judgement — I cannot change it automatically.'});
+    });
+    findings.sort((x,y)=>(x.severity==='FAIL'?0:1)-(y.severity==='FAIL'?0:1));
+    const counts={fail:findings.filter(f=>f.severity==='FAIL').length, warning:findings.filter(f=>f.severity!=='FAIL').length};
+    return {ok:true, message:`${findings.length} finding(s): ${counts.fail} failure(s), ${counts.warning} warning(s); ${fixes.length} can be fixed automatically.`, data:{findings, fixes, counts}};
+  }
+
+  normalizeChanges(a){
+    const ch={};
+    if(a.flowPct!=null){ const v=Number(a.flowPct); if(!isFinite(v) || v<=-95 || v>1000) return {error:'A flow change must be between -95% and +1000%.'}; ch.flowPct=v; }
+    if(a.flowM3h!=null){ const v=Number(a.flowM3h); if(!(v>0) || v>1e6) return {error:'Flow must be above 0 and at most 1,000,000 m³/h.'}; ch.flowM3h=v; }
+    if(a.lengthPct!=null){ const v=Number(a.lengthPct); if(!isFinite(v) || v<=-95 || v>1000) return {error:'A length change must be between -95% and +1000%.'}; ch.lengthPct=v; }
+    if(a.schedule!=null){ const s=String(a.schedule).toUpperCase(); if(!['5','10','20','30','40','60','80','100','120','140','160','XXS'].includes(s)) return {error:'Schedule must be 5, 10, 20, 30, 40, 60, 80, 100, 120, 140, 160 or XXS.'}; ch.schedule=s; }
+    if(a.sizeStep!=null){ const v=Math.round(Number(a.sizeStep)); if(!(v!==0 && Math.abs(v)<=3)) return {error:'A size step must be between 1 and 3 sizes, up or down.'}; ch.sizeStep=v; }
+    if(!Object.keys(ch).length) return {error:'Tell me what to change: the flow (for example +20%), the schedule, the pipe size (one size up or down) or the length.'};
+    return ch;
+  }
+  flowFactor(ch, Q0){
+    let Q1=Q0;
+    if(ch.flowM3h!=null) Q1=ch.flowM3h/3600; else if(ch.flowPct!=null) Q1=Q0*(1+ch.flowPct/100);
+    return {Q1, k: Q0>0 ? Q1/Q0 : 1};
+  }
+  transformItems(items, ch, k){
+    const r3=(x)=>Math.round(x*1000)/1000, n=this.app.pipeDb.nps.length;
+    items.forEach(p=>{
+      if(p.type==='segment'){
+        if(ch.lengthPct!=null) p.lengthM=r3(p.lengthM*(1+ch.lengthPct/100));
+        if(k!==1){ if(p.flowValueM3h) p.flowValueM3h=r3(p.flowValueM3h*k); if(p.flowValueKgs) p.flowValueKgs=r3(p.flowValueKgs*k); }
+        const asme=!p.pipeStandard || p.pipeStandard==='ASME';
+        if(asme && typeof p.npsIndex==='number'){
+          if(ch.schedule!=null && p.schedule!=='custom') p.schedule=String(ch.schedule);
+          if(ch.sizeStep) p.npsIndex=Math.min(Math.max(p.npsIndex+ch.sizeStep,0), n-1);
+        }
+      } else if(p.type==='junction' && k!==1){
+        (p.branches||[]).forEach(b=>{ b.flowM3h=r3((b.flowM3h||0)*k); });
+        if(p.expectedHeaderM3h!=null && p.expectedHeaderM3h!=='') p.expectedHeaderM3h=r3(p.expectedHeaderM3h*k);
+      }
+    });
+  }
+  describeChanges(ch, Q0, Q1){
+    const parts=[];
+    if(Math.abs(Q1-Q0)>1e-12){ const pct=100*(Q1-Q0)/Q0; parts.push(`flow ${(Q0*3600).toFixed(1)} → ${(Q1*3600).toFixed(1)} m³/h (${pct>0?'+':''}${pct.toFixed(0)}%)`); }
+    if(ch.lengthPct!=null) parts.push(`pipe length ${ch.lengthPct>0?'+':''}${ch.lengthPct}%`);
+    if(ch.schedule!=null) parts.push(`Schedule ${ch.schedule} on every ASME segment`);
+    if(ch.sizeStep) parts.push(`every ASME pipe ${Math.abs(ch.sizeStep)} size${Math.abs(ch.sizeStep)>1?'s':''} ${ch.sizeStep>0?'larger':'smaller'}`);
+    return parts.join(', ');
+  }
+
+  /** What-if: runs the SAME calculation engine on a copy — the real design is never touched. */
+  whatIf(a){
+    const app=this.app, res0=app.lastResult, ctx=app.lastCtx;
+    if(!res0 || !ctx || !res0.segResults || !res0.segResults.length) return {ok:false, message:'Add at least one pipe segment first — there is nothing to test yet.'};
+    const ch=this.normalizeChanges(a||{}); if(ch.error) return {ok:false, message:ch.error};
+    const {Q1,k}=this.flowFactor(ch, res0.Q_m3s);
+    const copy=JSON.parse(JSON.stringify(app.pipeline)); this.transformItems(copy, ch, k);
+    const res1=app.calc.run(copy, res0.fluid, Q1, ctx.staticPressureKpa, ctx.pumpEff, ctx.opHours, ctx.elecCost, ctx.npshMarginM, ctx.frictionMethod);
+    const baseline=this.stats(res0, app.pipeline), scenario=this.stats(res1, copy);
+    const key=(m)=>m.replace(/[\d.]+/g,'#');
+    const baseKeys=new Set(baseline.issues.map(i=>key(i.msg))), scenKeys=new Set(scenario.issues.map(i=>key(i.msg)));
+    const newIssues=scenario.issues.filter(i=>!baseKeys.has(key(i.msg))), resolved=baseline.issues.filter(i=>!scenKeys.has(key(i.msg)));
+    const desc=this.describeChanges(ch, res0.Q_m3s, Q1);
+    return {ok:true, message:`What if ${desc}: friction ${baseline.frictionKPa.toFixed(1)} → ${scenario.frictionKPa.toFixed(1)} kPa, power ${baseline.brakeKW.toFixed(2)} → ${scenario.brakeKW.toFixed(2)} kW.`,
+      data:{changes:ch, desc, baseline, scenario, newIssues, resolved}};
+  }
+  applyScenario(a){
+    const app=this.app, env=this.env, res=app.lastResult;
+    if(!res || !res.segResults || !res.segResults.length) return {ok:false, message:'Nothing to change — the pipeline is empty.'};
+    const ch=this.normalizeChanges(a||{}); if(ch.error) return {ok:false, message:ch.error};
+    const {Q1,k}=this.flowFactor(ch, res.Q_m3s), desc=this.describeChanges(ch, res.Q_m3s, Q1);
+    let flowState=null;
+    if(Math.abs(k-1)>1e-12){
+      flowState=env.getFlowState ? env.getFlowState() : null;
+      if(!flowState || !env.setFlowState) return {ok:false, message:'I cannot change the flow input from here.'};
+    }
+    this.transformItems(app.pipeline, ch, k);
+    if(flowState) env.setFlowState({basis:flowState.basis, value:String(Math.round(parseFloat(flowState.value)*k*1000)/1000)});
+    app.renderPipelineList(); app.recalculate();
+    return {ok:true, label:`Apply what-if: ${desc}`, message:`Applied: ${desc}.`};
+  }
+
+  /** Pump and VFD advisor — reuses PumpEngine (the same maths as the Pump Engineering page). */
+  pumpAdvice(){
+    const app=this.app, res=app.lastResult, ctx=app.lastCtx, env=this.env;
+    if(!res || !ctx || !res.segResults || !res.segResults.length) return {ok:false, message:'Add at least one pipe segment first — the pump check needs a duty point.'};
+    if(res.isGravityAssisted) return {ok:true, noop:true, message:'Gravity supplies more pressure than the pipeline needs, so no pump is required.', data:{gravity:true}};
+    if(app.pumpImportResult && !app.pumpImportResult.valid) return {ok:false, message:'The pump CSV import has an error — fix it on the Pump Engineering page first.'};
+    const pts=(app.pumpCurvePoints||[]).filter(p=>p.Q!=null && p.H!=null && !isNaN(p.Q) && !isNaN(p.H));
+    const g=9.80665, rho=res.rho, Q=res.Q_m3s*3600, H=res.totalDynamicHeadMDisplay, brake=res.brakePowerW/1000;
+    const sizes=PressureDropApp.STANDARD_MOTOR_SIZES_KW, motorFor=(kw)=>sizes.find(m=>m>=kw*1.15) || sizes[sizes.length-1];
+    const data={flowM3h:Q, headM:H, brakeKW:brake, hasCurve:pts.length>=2, ratedHz:(env.getRatedHz && env.getRatedHz()) || 50};
+    if(!data.hasCurve){ data.motorKW=motorFor(brake); return {ok:true, message:`Duty ${Q.toFixed(1)} m³/h at ${H.toFixed(1)} m; suggested motor ${data.motorKW} kW. No pump curve entered yet.`, data}; }
+    const sysH=(q)=>app.calc.systemHeadAtFlow(app.pipeline, q/3600, ctx.frictionMethod, res.fluid)+(res.staticPressurePa/(rho*g));
+    const qMax=Math.max(Q*2, 10, ...pts.map(p=>p.Q)), hz0=data.ratedHz;
+    data.validation=PumpEngine.validateDuty(pts, Q, H);
+    data.op=PumpEngine.findIntersection(pts, sysH, qMax);
+    data.bep=PumpEngine.bep(pts);
+    data.bepDistancePct=(data.op && data.bep && data.bep.Q>0) ? 100*Math.abs(data.op.Q-data.bep.Q)/data.bep.Q : null;
+    const at=(hz)=>PumpEngine.findIntersection(PumpEngine.scaleToFrequency(pts, hz0, hz), sysH, qMax*1.5);
+    const op50=at(50); data.sug=null;
+    for(let hz=30; hz<=60; hz+=0.5){ const o=at(hz); if(o && o.Q>=Q*0.98){ data.sug={hz, op:o}; break; } }
+    data.saving=(op50 && data.sug && op50.P!=null && data.sug.op.P!=null) ? (op50.P-data.sug.op.P)*(ctx.opHours||0)*(ctx.elecCost||0) : null;
+    data.motorKW=motorFor(data.op && data.op.P>0 ? data.op.P : brake);
+    if(res.cav && data.op && data.op.NPSHr!=null) data.npsh={available:res.cav.npshA, required:data.op.NPSHr, margin:res.cav.npshA-data.op.NPSHr};
+    return {ok:true, message:`Pump check: ${data.validation.status}${data.op?`, operating point ${data.op.Q.toFixed(1)} m³/h at ${data.op.H.toFixed(1)} m`:''}${data.sug?`, suggested ${data.sug.hz.toFixed(1)} Hz`:''}.`, data};
+  }
 }
 
 class ChatBrain{
   constructor(app, hooks, tools){
-    this.app=app; this.hooks=hooks||{}; this.tools=tools||null; this.pending=null; this.lastProposal=null;
+    this.app=app; this.hooks=hooks||{}; this.tools=tools||null; this.pending=null; this.lastProposal=null; this.lastScenario=null;
     CHAT_KB.forEach(e=>{ if(!e._k) e._k=e.k.map(chatNorm).filter(Boolean).map(s=>s.split(' ')); });
     CHAT_PAGES.forEach(p=>{ if(!p._n) p._n=p.names.map(chatNorm).map(s=>s.split(' ')); });
   }
@@ -3799,7 +4053,7 @@ class ChatBrain{
   }
   say(html, chips, intent){ return {html, chips:chips||this.defaultChips(), confirm:false, intent:intent||''}; }
   ask(html, run, intent){ this.pending={run}; return {html, chips:[], confirm:true, intent:intent||''}; }
-  defaultChips(){ return ['How do I start a new calculation?','Explain my results','Why is my pressure drop high?','What can you do?']; }
+  defaultChips(){ return ['How do I start a new calculation?','Review my design','Explain my results','What can you do?']; }
 
   reply(raw){
     const text=String(raw==null?'':raw).trim();
@@ -3814,10 +4068,11 @@ class ChatBrain{
     if(faq) return this.answerKB(faq.id);
     if(tokens.length<=3 && /^(hi|hii|hello|hey|namaste|yo|good morning|good afternoon|good evening)\b/.test(n)) return this.greeting();
     if(tokens.length<=6 && /\b(thanks|thank you|thx|thankyou)\b/.test(n)) return this.say("You're welcome! Ask me anything else about your design.", null, 'thanks');
+    if(/\b(what s new|whats new|latest updates?|change ?log|release notes|new features)\b/.test(n)) return this.whatsNew();
     if(/(what can you do|what do you do|how can you help|how do you help|your features|capabilities|who are you|what are you)/.test(n) || /^help( me)?$/.test(n)) return this.capabilities();
     const act=this.tryAction(text,n); if(act) return act;
     const nav=this.tryNavigation(n,tokens); if(nav) return nav;
-    const dyn=this.tryDynamic(n); if(dyn) return dyn;
+    const dyn=this.tryDynamic(n,text); if(dyn) return dyn;
     const kb=this.matchKB(tokens); if(kb) return this.answerKB(kb.id);
     return this.fallback();
   }
@@ -3826,11 +4081,109 @@ class ChatBrain{
   confirmNo(){ this.pending=null; return this.say("Okay — I won't change anything."); }
 
   greeting(){
-    return this.say(`Hi! I'm the <b>PressureDrop Guide</b>, a built-in assistant that works offline. I can:<br>• walk you through a calculation step by step<br>• open any page for you<br>• explain <i>your</i> live results and warnings<br>• add segments, fittings or junctions, switch units and set the velocity standard (I always ask first)<br>• answer questions about formulas, standards, pumps, VFDs and errors<br>Tap a suggestion, or the ❓ button for FAQs.`, null, 'greeting');
+    const n=this.tools ? this.tools.list().length : 0;
+    return this.say(`Hi! I'm the <b>PressureDrop Guide</b> — a built-in assistant that works offline and is being built step by step into an agent. I can explain your results, review your design and propose fixes, test what-if changes, check your pump and VFD options, optimise pipe sizes, and make changes for you (always asking first, always undoable). I currently have <b>${n}</b> tools.<br>Tap <b>What can you do?</b> for the full list, <b>What's new</b> for the latest update, or ❓ for FAQs.`, ['What can you do?','Review my design','Explain my results',"What's new"], 'greeting');
   }
   capabilities(){
-    return this.say(`<b>What I can do</b><br>• <b>Guide you</b> — “How do I start?”<br>• <b>Open pages</b> — “Take me to Pump Engineering”<br>• <b>Explain your results</b> — “Explain my results”, “Why is my pressure drop high?”, “What pump do I need?”, “Any errors in my design?”<br>• <b>Do simple actions</b> after you confirm — add a pipe segment (e.g. “add a 6 inch pipe 100 m long”), fitting or junction, switch Metric/US, set the velocity standard — and say “undo” to revert<br>• <b>Optimise a pipe size</b> — “Optimise my pipe size” (add “at 90 per kg” for a payback)<br>• <b>Show my tools and activity</b> — “What tools do you have?”, “Activity log”<br>• <b>Explain terms</b> — Reynolds number, K-factor, NPSH, BEP, affinity laws, junctions<br>• <b>Troubleshoot</b> — CSV import, mass-balance errors, empty charts, odd pump curves<br>I'm a rule-based guide for this tool, not a general AI, so I stick to PressureDrop and basic hydraulics.`, ['FAQs','Explain my results','How do I start a new calculation?'], 'capabilities');
+    const n=this.tools ? this.tools.list().length : 0, latest=CHAT_UPDATES[CHAT_UPDATES.length-1];
+    const blocks=CHAT_SKILLS.map(s=>`${s.icon} <b>${chatEsc(s.name)}</b><br>${s.items.map(i=>'&nbsp;&nbsp;• '+chatEsc(i)).join('<br>')}`).join('<br><br>');
+    return this.say(`<b>What I can do</b> — update ${latest.v}: ${chatEsc(latest.title)}<br>I have <b>${n}</b> tools I can use on your design.<br><br>${blocks}<br><br><span style="opacity:.75">I'm a rule-based guide for this tool, not a general AI, so I stick to PressureDrop and basic hydraulics. All the maths is done by the calculation engine, never guessed.</span>`, ["What's new",'FAQs','Review my design'], 'capabilities');
   }
+  whatsNew(){
+    const rows=[...CHAT_UPDATES].reverse().map(u=>`<b>Update ${u.v} — ${chatEsc(u.title)}</b><br>${chatEsc(u.text)}`);
+    return this.say(`<b>What's new</b><br>${rows.join('<br><br>')}<br><br><span style="opacity:.75">Each update adds tools that a future AI agent will call — this assistant is being built step by step into an agent.</span>`, ['What can you do?','What tools do you have?'], 'whatsnew');
+  }
+
+  reviewReply(){
+    const s=this.snap(); if(!s) return this.noData();
+    const r=this.tools.call('review_design',{});
+    if(r.ok===false) return this.say('⚠ '+chatEsc(r.message), null, 'tool-error:review_design');
+    const d=r.data, icon={FAIL:'🔴', WARNING:'🟠'};
+    if(!d.findings.length) return this.say('✅ <b>Design review: no problems found.</b> Every velocity, junction balance and design check is within limits.', ['Explain my results','What if the flow goes up 20%?'], 'dyn:review');
+    const lines=d.findings.map(f=>`${icon[f.severity]||'🟠'} <b>${chatEsc(f.title)}</b><br>&nbsp;&nbsp;${f.fix ? '🔧 Fix: '+chatEsc(f.fix.description) : '👉 '+chatEsc(f.manual||'This needs your judgement.')}`);
+    const head=`<b>Design review</b> — ${d.counts.fail} failure(s), ${d.counts.warning} warning(s)<br>${lines.join('<br>')}`;
+    if(!d.fixes.length) return this.say(head, ['Explain my results'], 'dyn:review');
+    const fixes=d.fixes;
+    const fmt=(res)=>{
+      const x=res.data, again=this.tools.call('review_design',{}).data;
+      const stillAuto=again.fixes.length, stillManual=again.findings.length-again.fixes.length;
+      return `✅ <b>Applied ${x.steps.filter(t=>!t.noop).length} fix(es) as one step</b><br>${x.steps.filter(t=>!t.noop).map(t=>'• '+chatEsc(t.message)).join('<br>')}<br><br>Design checks: ${x.before.fails} fail / ${x.before.warnings} warning → <b>${x.after.fails} fail / ${x.after.warnings} warning</b><br>Friction drop ${x.before.frictionKPa.toFixed(1)} → ${x.after.frictionKPa.toFixed(1)} kPa · pump power ${x.before.brakeKW.toFixed(2)} → ${x.after.brakeKW.toFixed(2)} kW<br>`+
+        (stillAuto ? `🔁 ${stillAuto} more fix(es) became possible after these changes — say “review my design” again.<br>` : '')+
+        (stillManual>0 ? `👉 ${stillManual} item(s) still need your decision.` : '✅ Nothing left that needs you.');
+    };
+    return this.ask(head+`<br><br>Apply the <b>${fixes.length}</b> automatic fix(es) as one step? You can undo them all with one “undo”.`, ()=>this.runTool('apply_fix_plan',{fixes}, ['Review my design','Undo','Explain my results'], fmt), 'dyn:review-plan');
+  }
+
+  parseWhatIf(text,n){
+    const ch={}, low=text.toLowerCase();
+    const pm=low.match(/(\d+(?:\.\d+)?)\s*%/);
+    if(pm){
+      const win=low.slice(Math.max(0,pm.index-28), pm.index+pm[0].length+28);
+      const neg=/\b(reduc|decreas|lower|less|drop|down|minus|cut|smaller|shorter|fall|fewer)\w*/.test(win), pos=/\b(up|increas|higher|more|rise|grow|longer|add|extra|plus|bigger)\w*/.test(win);
+      const v=parseFloat(pm[1])*((neg && !pos) ? -1 : 1);
+      if(/\b(length|longer|shorter)\b/.test(win)) ch.lengthPct=v; else ch.flowPct=v;
+    }
+    const am=text.match(/(\d+(?:\.\d+)?)\s*(?:m3\s*\/\s*h|m³\s*\/\s*h|m3h|cmh)/i);
+    if(am && ch.flowPct==null) ch.flowM3h=parseFloat(am[1]);
+    const sm=n.match(/\bsch(?:edule)?\s*(\d+|xxs)\b/); if(sm) ch.schedule=sm[1].toUpperCase();
+    const words={one:1,two:2,three:3,'1':1,'2':2,'3':3};
+    const m2=n.match(/\b(one|two|three|1|2|3|next)\s+sizes?\s+(larger|bigger|up|smaller|down|lower)\b/);
+    if(m2){ const cnt=m2[1]==='next' ? 1 : words[m2[1]]; ch.sizeStep=/(larger|bigger|up)/.test(m2[2]) ? cnt : -cnt; }
+    else if(/\b(upsize|larger pipes?|bigger pipes?)\b/.test(n)) ch.sizeStep=1;
+    else if(/\b(downsize|smaller pipes?)\b/.test(n)) ch.sizeStep=-1;
+    return ch;
+  }
+  whatIfReply(text,n){
+    const ch=this.parseWhatIf(text,n);
+    if(!Object.keys(ch).length){
+      if(/^(how|why|where|what is|what are)\b/.test(n)) return null; // a question about what-if, not a scenario
+      return this.say('Tell me what to test, for example “What if the flow goes up 20%?”, “What if I use schedule 80?”, “What if every pipe is one size larger?” or “What if the pipe is 10% longer?”.', ['What if the flow goes up 20%?','What if I use schedule 80?','What if every pipe is one size larger?'], 'dyn:whatif-help');
+    }
+    const s=this.snap(); if(!s) return this.noData();
+    const r=this.tools.call('what_if',ch);
+    if(r.ok===false) return this.say('⚠ '+chatEsc(r.message), null, 'tool-error:what_if');
+    const d=r.data, b=d.baseline, c=d.scenario, u=this.app.units.labels(), cur=u.cost.split('/')[0];
+    const delta=(x,y)=>x>1e-9 ? ` (${y>=x?'+':''}${(100*(y-x)/x).toFixed(0)}%)` : '';
+    const L=[`• Friction pressure drop: ${b.frictionKPa.toFixed(1)} → <b>${c.frictionKPa.toFixed(1)} kPa</b>${delta(b.frictionKPa,c.frictionKPa)}`,
+      `• Pump head: ${b.tdhM.toFixed(1)} → <b>${c.tdhM.toFixed(1)} m</b>`,
+      `• Brake power: ${b.brakeKW.toFixed(2)} → <b>${c.brakeKW.toFixed(2)} kW</b>${delta(b.brakeKW,c.brakeKW)}`,
+      `• Annual energy cost: ${b.annualCost.toFixed(0)} → <b>${c.annualCost.toFixed(0)} ${cur}</b>${delta(b.annualCost,c.annualCost)}`,
+      `• Highest velocity: ${b.maxV.toFixed(2)} → <b>${c.maxV.toFixed(2)} m/s</b>`,
+      `• Design checks: ${b.fails} fail / ${b.warnings} warning → <b>${c.fails} fail / ${c.warnings} warning</b>`];
+    let html=`<b>What if: ${chatEsc(d.desc)}</b><br><span style="opacity:.75">Tested on a copy — your design has not changed.</span><br>${L.join('<br>')}`;
+    if(d.newIssues.length) html+=`<br><br>🆕 <b>New problems</b><br>${d.newIssues.slice(0,4).map(i=>'• '+chatEsc(i.msg)).join('<br>')}`;
+    if(d.resolved.length) html+=`<br><br>✅ <b>Problems this would fix</b><br>${d.resolved.slice(0,4).map(i=>'• '+chatEsc(i.msg)).join('<br>')}`;
+    this.lastScenario={changes:ch, desc:d.desc};
+    return this.say(html, ['Keep this change','Discard it','Review my design'], 'dyn:whatif');
+  }
+  keepScenario(){
+    const p=this.lastScenario;
+    if(!p) return this.say('There is no what-if waiting. Ask one first, for example “What if the flow goes up 20%?”.', ['What if the flow goes up 20%?'], 'dyn:noscenario');
+    return this.ask(`Apply this change to your real design — <b>${chatEsc(p.desc)}</b>? You can undo it.`, ()=>{ const r=this.runTool('apply_scenario',p.changes); this.lastScenario=null; return r; }, 'action:applyScenario');
+  }
+  discardScenario(){ this.lastScenario=null; return this.say("Discarded — your design was never changed.", null, 'dyn:discard'); }
+
+  pumpReply(){
+    const s=this.snap(); if(!s) return this.noData();
+    const r=this.tools.call('pump_advice',{});
+    if(r.ok===false) return this.say('⚠ '+chatEsc(r.message), null, 'tool-error:pump_advice');
+    const d=r.data, cur=this.app.units.labels().cost.split('/')[0];
+    if(d.gravity) return this.say(chatEsc(r.message), ['Explain my results'], 'dyn:pump');
+    let html=`<b>Pump check</b> — duty <b>${d.flowM3h.toFixed(1)} m³/h</b> at <b>${d.headM.toFixed(1)} m</b> (brake power ${d.brakeKW.toFixed(2)} kW)<br>`;
+    if(!d.hasCurve) return this.say(html+`No pump curve entered yet — add at least 2 points on <b>Pump Engineering</b> for a full check. From the duty alone, a suitable motor is <b>${d.motorKW} kW</b> (brake power + 15%, next standard size).`, ['Take me to Pump Engineering','How does the pump and VFD advisor work?'], 'dyn:pump');
+    const icon={PASS:'✅', WARNING:'🟠', FAIL:'🔴', INFO:'ℹ️'};
+    html+=`${icon[d.validation.status]||''} <b>${d.validation.status}</b> — ${chatEsc(d.validation.msg)}<br>`;
+    if(d.op) html+=`• Operating point: <b>${d.op.Q.toFixed(1)} m³/h</b> at ${d.op.H.toFixed(1)} m${d.op.Eff?`, ${d.op.Eff.toFixed(0)}% efficiency`:''}${d.op.P>0?`, ${d.op.P.toFixed(2)} kW`:''}${d.bepDistancePct!=null?` — ${d.bepDistancePct.toFixed(0)}% from the BEP flow`:''}<br>`;
+    else html+='• The pump curve never crosses your system curve in range — the pump is too small or too large for this pipeline.<br>';
+    if(d.op && d.op.Q>d.flowM3h*1.25) html+=`• At full speed this pump would deliver <b>${d.op.Q.toFixed(1)} m³/h</b> — ${(100*(d.op.Q-d.flowM3h)/d.flowM3h).toFixed(0)}% more than the ${d.flowM3h.toFixed(1)} m³/h you need. Throttling wastes that energy; a VFD (below) or a trimmed impeller avoids it.<br>`;
+    if(d.bep) html+=`• Best efficiency point: ${d.bep.Q.toFixed(1)} m³/h at ${d.bep.H.toFixed(1)} m, ${d.bep.Eff.toFixed(0)}% efficiency<br>`;
+    if(d.sug) html+=`• VFD: run at <b>${d.sug.hz.toFixed(1)} Hz</b> instead of 50 Hz — still delivers ${d.sug.op.Q.toFixed(1)} m³/h${d.sug.op.P>0?` at ${d.sug.op.P.toFixed(2)} kW`:''}${d.saving!=null?` — saves about <b>${d.saving.toFixed(0)} ${cur} per year</b>`:''}${d.sug.hz>d.ratedHz?' (above the rated frequency — check the motor and pump limits)':''}<br>`;
+    else html+='• VFD: no frequency between 30 and 60 Hz delivers the required flow with this curve.<br>';
+    html+=`• Motor: <b>${d.motorKW} kW</b> (shaft power at the operating point + 15%, next standard size)<br>`;
+    if(d.npsh) html+=`• NPSH: available ${d.npsh.available.toFixed(1)} m vs the pump needs ${d.npsh.required.toFixed(1)} m → margin ${d.npsh.margin.toFixed(1)} m ${d.npsh.margin>=0.5?'✅':'⚠️'}<br>`;
+    return this.say(html, ['Take me to Pump Engineering','Explain my results'], 'dyn:pump');
+  }
+
   faqPanel(){
     const items=CHAT_FAQ.map(f=>`<button class="chat-faq-btn" data-q="${chatEsc(f.q)}">${chatEsc(f.q)}</button>`).join('');
     return this.say(`<b>Frequently asked questions</b><br>Tap one to see the answer:<div class="chat-faq-list">${items}</div>`, ['Explain my results','What can you do?'], 'faq');
@@ -3861,6 +4214,8 @@ class ChatBrain{
     if(/\b(activity log|action log|show (the )?log|what did you (do|change)|history of (changes|actions))\b/.test(n)) return this.activityLog();
     if(/^(what|which|show|list)\b.*\btools?\b/.test(n) || /what actions can you (take|do|perform)/.test(n)) return this.toolList();
     if(/^apply (the )?(recommended|energy saving|larger|bigger|alternative)( size| option)?$/.test(n)) return this.applyProposal(n);
+    if(/^(keep|accept|apply)( this| that| the)?( change| scenario| what if)?$/.test(n)) return this.keepScenario();
+    if(/^(discard|drop|forget|cancel)( this| it| that| the)?( change| scenario| what if)?$/.test(n)) return this.discardScenario();
     const howTo=/^(how|where|what|why|which|when)\b/.test(n) || /\bhow (do|can|to|should|would)\b/.test(n);
     if(howTo) return null;
 
@@ -3914,12 +4269,12 @@ class ChatBrain{
     return null;
   }
 
-  runTool(name,args,chips){
+  runTool(name,args,chips,format){
     if(!this.tools) return this.say('Tools are not available in this session.');
     const r=this.tools.call(name,args||{});
     if(r.ok===false) return this.say('⚠ '+chatEsc(r.message||'That did not work.'), null, 'tool-error:'+name);
     const tool=this.tools.registry[name];
-    let body = r.html!=null ? r.html : chatEsc(r.message||'Done.');
+    let body = format ? format(r) : (r.html!=null ? r.html : chatEsc(r.message||'Done.'));
     const changed = tool.risk==='change' && !r.noop;
     if(changed) body+='<br><span style="opacity:.75">Say “undo” to revert this.</span>';
     if(tool.risk!=='meta') body+=`<br><span style="opacity:.6;font-size:11px;">🔧 ${chatEsc(name)}(${chatEsc(JSON.stringify(args||{}))})</span>`;
@@ -4020,7 +4375,11 @@ class ChatBrain{
     return this.say(`Opening <b>${chatEsc(best.title)}</b> — ${best.about}.`, null, 'nav:'+best.id);
   }
 
-  tryDynamic(n){
+  tryDynamic(n,text){
+    text=text||n;
+    if(/\bwhat (if|happens if|would happen if)\b/.test(n) || /^(suppose|simulate)\b/.test(n)){ const w=this.whatIfReply(text,n); if(w) return w; }
+    if(!/^(how|what is|what are|why|which|when|where)\b/.test(n) && (/\b(review|audit)\b.*\b(design|pipeline|system|calculation)\b/.test(n) || /\bdesign review\b/.test(n) || /\bfix (my|the) (design|pipeline|problems?|issues?|errors?)\w*/.test(n) || /\bauto ?fix\b/.test(n) || /\bfix (everything|it all|all)\b/.test(n))) return this.reviewReply();
+    if(/\b(is|are) my pump\b|\bcheck my pump\b|\bpump (suitable|suitability|ok|okay|adequate|enough|check)\b|\bwhat (frequency|hz)\b|\b(best|optimum|optimal|suggested|recommended) (vfd )?(frequency|hz)\b|\bhow much\b.*\bvfd\b|\bvfd (advice|saving|savings|frequency)\b/.test(n)) return this.pumpReply();
     if(/\b(optimi[sz]e|optimi[sz]ation|right size|best size|best pipe size|resize|downsize|upsize)\b/.test(n)) return this.optimizeReply(n);
     if((/\b(pressure|head)\b.*\b(drop|loss)/.test(n) && /\b(high|large|big|huge|too|excessive|reduce|lower|cut|decrease|minimi[sz]e)\b/.test(n))
        || /\b(biggest|largest|main|major) (loss|source)/.test(n) || /^where (is|are) (the )?(loss|losses)/.test(n)) return this.whyPressureHigh();
@@ -4122,6 +4481,9 @@ class ChatUI{
       click:(id)=>{ const el=document.getElementById(id); if(el) el.click(); },
       setVelocityTemplate:(name)=>{ const sel=document.getElementById('velocityTemplate'); if(sel){ sel.value=name; sel.dispatchEvent(new Event('change')); } },
       setVelocityRange:(a,b)=>{ const mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(mn&&mx){ mn.value=a; mn.dispatchEvent(new Event('input')); mx.value=b; mx.dispatchEvent(new Event('input')); } },
+      getFlowState:()=>{ const b=document.getElementById('flowBasis'), v=document.getElementById('flowValue'); return (b&&v) ? {basis:b.value, value:v.value} : null; },
+      setFlowState:(st)=>{ const b=document.getElementById('flowBasis'), v=document.getElementById('flowValue'); if(!b||!v||!st) return; if(b.value!==st.basis){ b.value=st.basis; b.dispatchEvent(new Event('change')); } v.value=st.value; v.dispatchEvent(new Event('input')); },
+      getRatedHz:()=>{ const e=document.getElementById('pumpRatedHz'); return e ? (parseFloat(e.value)||50) : 50; },
       syncVelocityInputs:(dc)=>{ const t=document.getElementById('velocityTemplate'), mn=document.getElementById('velMinInput'), mx=document.getElementById('velMaxInput'); if(t) t.value=dc.template; if(mn) mn.value=dc.vMin; if(mx) mx.value=dc.vMax; }
     };
     this.tools=new AgentTools(app,env);
